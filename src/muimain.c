@@ -227,6 +227,11 @@ BOOL Init_Libs()
 static struct Task *main_task;             /* The task running main() */
 static struct Task *volatile video_task;   /* The task running vidcthreadrunner2() */
 static struct MUI_CustomClass *mcc;
+/* Bits for mouse_mouse_press() */
+#define MOUSE_ADJUST	2
+#define MOUSE_MENU	4
+
+static int swap_mouse = 0;                   /* Menu on the right button, Adjust on the middle one */
 static char fatal_message[512];            /* Set if the emulator stops because of an error */
 
 /**
@@ -581,19 +586,21 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 				 case SELECTUP:
 					 mouse_mouse_release(1);
 					 break;
-				 /* Right button is Menu, middle button is Adjust */
+				 /* As on a RISC OS mouse the middle button is Menu and the right
+				    button is Adjust, unless the option swapmouse is given */
 				 case MENUDOWN:
-					 mouse_mouse_press(4);
+					 if (_isinobject(mx, my))
+						 mouse_mouse_press(swap_mouse ? MOUSE_MENU : MOUSE_ADJUST);
 					 break;
 				 case MENUUP:
-					 mouse_mouse_release(4);
+					 mouse_mouse_release(swap_mouse ? MOUSE_MENU : MOUSE_ADJUST);
 					 break;
 				 case MIDDLEDOWN:
 					 if (_isinobject(mx, my))
-						 mouse_mouse_press(2);
+						 mouse_mouse_press(swap_mouse ? MOUSE_ADJUST : MOUSE_MENU);
 					 break;
 				 case MIDDLEUP:
-					 mouse_mouse_release(2);
+					 mouse_mouse_release(swap_mouse ? MOUSE_ADJUST : MOUSE_MENU);
 					 break;
 				 default:
 					 break;
@@ -931,6 +938,7 @@ int main(int argc, char **argv)
     
     arm_init();
     /* Let the host rest when RISC OS has nothing to do */
+    swap_mouse = has_option(argc, argv, "swapmouse");
     config.cpu_idle = !has_option(argc, argv, "noidle");
     printf("Idle sleep: %s\n", config.cpu_idle ? "on (start with \"noidle\" to switch it off)" : "off");
     if (has_option(argc, argv, "nojit")) {
