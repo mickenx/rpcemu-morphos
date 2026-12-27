@@ -33,7 +33,6 @@
 #include <proto/cybergraphics.h>
 #include "iomd.h"
 #include "superio.h"
-#define fatal printf
 #define rpclog printf
 #define  error printf
 #ifdef __cplusplus
@@ -77,7 +76,7 @@ struct Window *win;
 /* Note that networking is currently supported on Mac OS X with the Cocoa GUI
    version but not with the Allegro GUI. */
 #if defined __linux || defined __linux__ || defined WIN32 || defined _WIN32 || \
-    defined RPCEMU_COCOA_GUI
+    defined RPCEMU_COCOA_GUI || defined __MORPHOS__
 #define RPCEMU_NETWORKING
 #endif
 
@@ -187,7 +186,7 @@ typedef struct {
 	uint64_t	free;		/**< Free space on disk */
 } disk_info;
 
-//extern void fatal(const char *format, ...) __attribute__((noreturn));
+extern void fatal(const char *format, ...) __attribute__((noreturn, format(printf, 1, 2)));
 //void error(const char *format, ...);
 
 extern int path_disk_info(const char *path, disk_info *d);

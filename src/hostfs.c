@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <clib/debug_protos.h>
 #include <dirent.h>
 #ifdef _MSC_VER
@@ -136,6 +137,8 @@ static char *cache_names = NULL;
 
 /** Current registration state of HostFS module with backend code */
 static HostFSState hostfs_state = HOSTFS_STATE_UNREGISTERED;
+
+HostFSStatistics hostfs_statistics;
 
 //#ifdef NDEBUG
 static inline void dbug_hostfs(const char *format, ...) { NOT_USED(format); }
@@ -403,15 +406,19 @@ path_construct(const char *old_path, const char *ro_path,
 }
 
 /**
+ * Everything about an object that can be found out from its Host name alone.
+ *
  * @param host_pathname Full Host path to object
- * @param ro_leaf       Optionally return RISC OS leaf
- *                      (filled-in if requested, and object found)
- * @param object_info   Return object info (filled-in)
+ * @param ro_leaf       Optionally return RISC OS leaf (filled-in if requested)
+ * @param file_type_ptr Return filetype
+ * @param load_ptr      Return load address, if the name contains it
+ * @param exec_ptr      Return exec address, if the name contains it
+ * @return true if the object has a timestamp and filetype, false if it has load
+ *         and exec addresses
  */
-static void
-hostfs_read_object_info(const char *host_pathname,
-                        char *ro_leaf,
-                        risc_os_object_info *object_info)
+static bool
+hostfs_parse_host_name(const char *host_pathname, char *ro_leaf,
+                       ARMword *file_type_ptr, ARMword *load_ptr, ARMword *exec_ptr)
 {
   ARMword file_type;
   bool is_timestamped = true; /* Assume initially it has timestamp/filetype */
@@ -420,13 +427,6 @@ hostfs_read_object_info(const char *host_pathname,
   const char *slash, *comma;
 
   assert(host_pathname);
-  assert(object_info);
-
-  hostfs_read_object_info_platform(host_pathname, object_info);
-
-  if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
-    return;
-  }
 
   file_type = DEFAULT_FILE_TYPE;
 
@@ -459,9 +459,8 @@ hostfs_read_object_info(const char *host_pathname,
           ARMword load, exec;
 
           if (sscanf(comma + 1, "%8x-%8x", &load, &exec) == 2) {
-            /* Replace timestamp information with load-exec addresses */
-            object_info->load = load;
-            object_info->exec = exec;
+            *load_ptr = load;
+            *exec_ptr = exec;
             is_timestamped = false;
             truncate_name = true;
           }
@@ -475,13 +474,7 @@ hostfs_read_object_info(const char *host_pathname,
     }
   }
 
-  /* If the file has timestamp/filetype, instead of load-exec, then fill in */
-  if (is_timestamped) {
-    /* Merge in the file_type */
-    object_info->load |= 0xfff00000 | (file_type << 8);
-  }
-
-  object_info->attribs = DEFAULT_ATTRIBUTES;
+  *file_type_ptr = file_type;
 
   if (ro_leaf) {
     /* Allocate and return leafname for RISC OS */
@@ -498,50 +491,133 @@ hostfs_read_object_info(const char *host_pathname,
 
     name_host_to_riscos(slash + 1, ro_leaf_len, ro_leaf);
   }
+
+  return is_timestamped;
 }
 
 /**
- * @param host_dir_path Full Host path to directory to scan
- * @param object        Object name to search for
- * @param host_name     Return Host name of object (filled-in if object found)
+ * @param host_pathname Full Host path to object
+ * @param ro_leaf       Optionally return RISC OS leaf
+ *                      (filled-in if requested, and object found)
  * @param object_info   Return object info (filled-in)
  */
 static void
-hostfs_path_scan(const char *host_dir_path,
-                 const char *object,
-                 char *host_name,
-                 risc_os_object_info *object_info)
+hostfs_read_object_info(const char *host_pathname,
+                        char *ro_leaf,
+                        risc_os_object_info *object_info)
+{
+  ARMword file_type, load, exec;
+
+  assert(host_pathname);
+  assert(object_info);
+
+  hostfs_statistics.lookups++;
+  hostfs_read_object_info_platform(host_pathname, object_info);
+
+  if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
+    return;
+  }
+
+  if (hostfs_parse_host_name(host_pathname, ro_leaf, &file_type, &load, &exec)) {
+    /* The file has timestamp/filetype, instead of load-exec.
+       Merge in the file_type */
+    object_info->load |= 0xfff00000 | (file_type << 8);
+  } else {
+    /* Replace timestamp information with load-exec addresses */
+    object_info->load = load;
+    object_info->exec = exec;
+  }
+
+  object_info->attribs = DEFAULT_ATTRIBUTES;
+}
+
+/**
+ * The names in the directories that were used last. Finding an object means
+ * searching every directory of its path, and RISC OS does that all the time.
+ *
+ * As the files can also be changed from outside of RISC OS, the names are only
+ * used for DIRECTORY_NAMES_LIFETIME seconds. Requests by RISC OS that can change
+ * names don't use them, see hostfs().
+ */
+#define DIRECTORY_NAMES_COUNT    32
+#define DIRECTORY_NAMES_LIFETIME 1 /* In calendar seconds, so up to 2 seconds */
+
+typedef struct {
+  char   *path;  /**< Host path of directory, NULL if unused */
+  char   *names; /**< For each object: NAME_UNKNOWN or NAME_DIRECTORY, then the
+                      Host name and the RISC OS name, both terminated by 0.
+                      The last object is followed by a 0 */
+  time_t time;   /**< When it was read */
+} directory_names;
+
+static directory_names names_cache[DIRECTORY_NAMES_COUNT];
+static bool names_cache_usable = false;
+static bool names_cache_outdated;   /**< Something in it doesn't exist any more */
+static time_t names_cache_now;      /**< Time of the current request */
+static time_t root_time = 0;        /**< When the root directory was last seen */
+
+#define NAME_UNKNOWN   'U' /* The type of the object is not known yet */
+#define NAME_DIRECTORY 'D'
+
+/** Is something that was read at this time still recent enough to be used? */
+static bool
+hostfs_names_cache_recent(time_t when)
+{
+  return names_cache_usable && names_cache_now >= when &&
+         names_cache_now <= when + DIRECTORY_NAMES_LIFETIME;
+}
+
+/** Forget the names in all directories */
+static void
+hostfs_names_cache_flush(void)
+{
+  unsigned i;
+
+  for (i = 0; i < DIRECTORY_NAMES_COUNT; i++) {
+    free(names_cache[i].path);
+    free(names_cache[i].names);
+    names_cache[i].path = NULL;
+    names_cache[i].names = NULL;
+  }
+  root_time = 0;
+}
+
+/**
+ * Read the names of all objects in a directory.
+ *
+ * @param host_dir_path Full Host path to directory
+ * @return Same format as directory_names.names, to be freed by the caller.
+ *         NULL if the directory can't be read
+ */
+static char *
+hostfs_read_names(const char *host_dir_path)
 {
   DIR *d;
   struct dirent *entry;
-  size_t c;
-  //char tpath [1024];
-  //strcpy(tpath,"/hostfs/");
-  //strcat(tpath,host_dir_path);
-  //strcpy(host_dir_path,tpath);
-  assert(host_dir_path && object);
-  assert(host_name);
-  assert(object_info);
+  size_t used = 0, capacity = 2048;
+  char *names;
 
+  hostfs_statistics.directories++;
   d = opendir(host_dir_path);
   if (!d) {
     switch (errno) {
     case ENOENT: /* Object not found */
     case ENOTDIR: /* Object not a directory */
-      object_info->type = OBJECT_TYPE_NOT_FOUND;
       break;
 
     default:
       fprintf(stderr, "hostfs_path_scan() could not opendir() \'%s\': %s %d\n",
               host_dir_path, strerror(errno), errno);
-      object_info->type = OBJECT_TYPE_NOT_FOUND;
     }
-
-    return;
+    return NULL;
   }
 
-  while ((entry = readdir(d)) != NULL) {
+  names = malloc(capacity);
+
+  while (names != NULL && (entry = readdir(d)) != NULL) {
     char entry_path[PATH_MAX], ro_leaf[PATH_MAX];
+    ARMword file_type, load, exec;
+    size_t host_size, ro_size, c;
 
     /* Ignore the current directory and it's parent */
     if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
@@ -552,35 +628,200 @@ hostfs_path_scan(const char *host_dir_path,
     strcat(entry_path, "/");
     strcat(entry_path, entry->d_name);
 
-    hostfs_read_object_info(entry_path, ro_leaf, object_info);
+    hostfs_parse_host_name(entry_path, ro_leaf, &file_type, &load, &exec);
 
-        for (c=0;c<strlen(ro_leaf);c++)
-        {
-                if (ro_leaf[c]=='/')
-                   ro_leaf[c]='.';
-        }
-
-    /* Ignore entries we can not read information about,
-       or which are neither regular files or directories */
-    if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
-      continue;
+    ro_size = strlen(ro_leaf) + 1;
+    host_size = strlen(entry->d_name) + 1;
+    for (c = 0; c < ro_size; c++) {
+      if (ro_leaf[c] == '/') {
+        ro_leaf[c] = '.';
+      }
     }
 
-    /* Compare leaf and object names in case-insensitive manner */
-    if (!STRCASEEQ(ro_leaf, object)) {
-      /* Names do not match */
-      continue;
-    }
+    /* Also leave space for the final terminator */
+    if (used + 1 + host_size + ro_size + 1 > capacity) {
+      char *larger;
 
-    /* A match has been found - exit the function early */
-    strcpy(host_name, entry->d_name);
-    closedir(d);
-    return;
+      capacity = (used + 1 + host_size + ro_size + 1) * 2;
+      larger = realloc(names, capacity);
+      if (larger == NULL) {
+        free(names);
+      }
+      names = larger;
+      if (names == NULL) {
+        break;
+      }
+    }
+    names[used++] = NAME_UNKNOWN;
+    memcpy(names + used, entry->d_name, host_size);
+    used += host_size;
+    memcpy(names + used, ro_leaf, ro_size);
+    used += ro_size;
   }
 
   closedir(d);
 
+  if (names == NULL) {
+    fprintf(stderr, "hostfs_read_names(): Out of memory\n");
+    exit(EXIT_FAILURE);
+  }
+  names[used] = '\0';
+
+  return names;
+}
+
+/**
+ * Search for an object in the names of a directory.
+ *
+ * @param names         From hostfs_read_names()
+ * @param host_dir_path Full Host path to directory
+ * @param object        Object name to search for
+ * @param host_name     Return Host name of object (filled-in if object found)
+ * @param object_info   Return object info (filled-in)
+ * @param type_only     Only object_info->type is needed if it is a directory
+ * @param outdated      Set to true if a name doesn't exist any more
+ */
+static void
+hostfs_search_names(char *names, const char *host_dir_path,
+                    const char *object, char *host_name,
+                    risc_os_object_info *object_info, bool type_only,
+                    bool *outdated)
+{
+  while (*names != '\0') {
+    char *entry_type = names;
+    const char *entry_name = names + 1;
+    const char *ro_leaf = entry_name + strlen(entry_name) + 1;
+
+    names += 1 + strlen(entry_name) + 1 + strlen(ro_leaf) + 1;
+
+    /* Compare leaf and object names in case-insensitive manner. Reading
+       information about an object is slow, so only do that afterwards */
+    if (STRCASEEQ(ro_leaf, object)) {
+      char entry_path[PATH_MAX];
+
+      if (type_only && *entry_type == NAME_DIRECTORY) {
+        object_info->type = OBJECT_TYPE_DIRECTORY;
+        strcpy(host_name, entry_name);
+        return;
+      }
+
+      strcpy(entry_path, host_dir_path);
+      strcat(entry_path, "/");
+      strcat(entry_path, entry_name);
+
+      /* Ignore entries we can not read information about,
+         or which are neither regular files or directories */
+      hostfs_read_object_info(entry_path, NULL, object_info);
+      if (object_info->type != OBJECT_TYPE_NOT_FOUND) {
+        if (object_info->type == OBJECT_TYPE_DIRECTORY) {
+          *entry_type = NAME_DIRECTORY;
+        }
+        strcpy(host_name, entry_name);
+        return;
+      }
+      *outdated = true;
+    }
+  }
+
   object_info->type = OBJECT_TYPE_NOT_FOUND;
+}
+
+/**
+ * @param host_dir_path Full Host path to directory to scan
+ * @param object        Object name to search for
+ * @param host_name     Return Host name of object (filled-in if object found)
+ * @param object_info   Return object info (filled-in)
+ * @param type_only     Only object_info->type is needed if it is a directory
+ */
+static void
+hostfs_path_scan(const char *host_dir_path,
+                 const char *object,
+                 char *host_name,
+                 risc_os_object_info *object_info,
+                 bool type_only)
+{
+  directory_names *slot = &names_cache[0];
+  bool outdated = false;
+  char *names;
+  unsigned i;
+
+  assert(host_dir_path && object);
+  assert(host_name);
+  assert(object_info);
+
+  if (names_cache_usable) {
+    for (i = 0; i < DIRECTORY_NAMES_COUNT; i++) {
+      directory_names *n = &names_cache[i];
+
+      if (n->path != NULL && STREQ(n->path, host_dir_path)) {
+        slot = n;
+        if (hostfs_names_cache_recent(n->time)) {
+          hostfs_search_names(n->names, host_dir_path, object, host_name,
+                              object_info, type_only, &outdated);
+          if (!outdated) {
+            return;
+          }
+          names_cache_outdated = true;
+        }
+        break;
+      }
+      /* Otherwise replace an unused one, or the oldest */
+      if (slot->path != NULL && (n->path == NULL || n->time < slot->time)) {
+        slot = n;
+      }
+    }
+  }
+
+  names = hostfs_read_names(host_dir_path);
+  if (names == NULL) {
+    /* Either not a directory, or it was removed since it was last seen */
+    names_cache_outdated = true;
+    object_info->type = OBJECT_TYPE_NOT_FOUND;
+    return;
+  }
+  hostfs_search_names(names, host_dir_path, object, host_name, object_info,
+                      type_only, &outdated);
+
+  if (names_cache_usable) {
+    char *path = malloc(strlen(host_dir_path) + 1);
+
+    if (path != NULL) {
+      strcpy(path, host_dir_path);
+      free(slot->path);
+      free(slot->names);
+      slot->path = path;
+      slot->names = names;
+      slot->time = names_cache_now;
+      return;
+    }
+  }
+  free(names);
+}
+
+/**
+ * Is a request by RISC OS certain not to change the names of any objects?
+ */
+static bool
+hostfs_keeps_names(const ARMul_State *state)
+{
+  switch (state->Reg[9]) {
+  case 0: /* Open */
+    return state->Reg[0] == OPEN_MODE_READ || state->Reg[0] == OPEN_MODE_UPDATE;
+  case 1: /* GetBytes */
+  case 2: /* PutBytes */
+  case 3: /* Args */
+  case 4: /* Close */
+    return true;
+  case 5: /* File: read catalogue information, load */
+    return state->Reg[0] == 5 || state->Reg[0] == 255;
+  case 6: /* Func: read directory, disc name, boot option, free space etc. */
+    switch (state->Reg[0]) {
+    case 14: case 15: case 19: case 23: case 24: case 27: case 30: case 35:
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 /**
@@ -590,10 +831,11 @@ hostfs_path_scan(const char *host_dir_path,
  * @return Detail on the error reason if path invalid
  */
 static enum FILECORE_ERROR
-hostfs_path_process(const char *ro_path,
-                    char *host_pathname,
-                    risc_os_object_info *object_info)
+hostfs_path_find(const char *ro_path,
+                 char *host_pathname,
+                 risc_os_object_info *object_info)
 {
+  bool type_only = false; /* Is only the type in object_info certain to be valid? */
   char component_name[PATH_MAX]; /* working Host component */
   char *component;
 
@@ -655,9 +897,17 @@ hostfs_path_process(const char *ro_path,
     case '$':
       strcat(host_pathname, "hostfs");
 	  //KPrintF("hostpath: %s\n",host_pathname);
+      if (hostfs_names_cache_recent(root_time) && STREQ(host_pathname, "hostfs")) {
+        object_info->type = OBJECT_TYPE_DIRECTORY;
+        type_only = true;
+        break;
+      }
       hostfs_read_object_info(host_pathname, NULL, object_info);
       if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
         return FILECORE_ERROR_NOTFOUND;
+      }
+      if (object_info->type == OBJECT_TYPE_DIRECTORY && STREQ(host_pathname, "hostfs")) {
+        root_time = names_cache_now;
       }
 
       break;
@@ -671,7 +921,8 @@ hostfs_path_process(const char *ro_path,
         *component = '\0'; /* add terminator */
 
         hostfs_path_scan(host_pathname, component_name,
-                         host_name, object_info);
+                         host_name, object_info, true);
+        type_only = true;
         if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
           /* This component of the path is invalid */
           /* Return what we have of the host_pathname */
@@ -709,7 +960,7 @@ hostfs_path_process(const char *ro_path,
     *component = '\0'; /* add terminator */
 
     hostfs_path_scan(host_pathname, component_name,
-                     host_name, object_info);
+                     host_name, object_info, false);
     if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
       /* This component of the path is invalid */
       /* Return what we have of the host_pathname */
@@ -720,9 +971,44 @@ hostfs_path_process(const char *ro_path,
     /* Append Host's name for this component to the working Host path */
     strcat(host_pathname, "/");
     strcat(host_pathname, host_name);
+  } else if (type_only) {
+    /* The path is "$", or ends with a dot */
+    hostfs_read_object_info(host_pathname, NULL, object_info);
+    if (object_info->type == OBJECT_TYPE_NOT_FOUND) {
+      names_cache_outdated = true;
+      return FILECORE_ERROR_NOTFOUND;
+    }
   }
 
   return 0;
+}
+
+/**
+ * @param ro_path       Full RISC OS path to object
+ * @param host_pathname Return full Host path to object (filled-in)
+ * @param object_info   Return object info (filled-in)
+ * @return Detail on the error reason if path invalid
+ */
+static enum FILECORE_ERROR
+hostfs_path_process(const char *ro_path,
+                    char *host_pathname,
+                    risc_os_object_info *object_info)
+{
+  enum FILECORE_ERROR error;
+
+  names_cache_outdated = false;
+  error = hostfs_path_find(ro_path, host_pathname, object_info);
+
+  if (object_info->type == OBJECT_TYPE_NOT_FOUND && names_cache_outdated &&
+      names_cache_usable)
+  {
+    /* A directory of the path has perhaps been changed from outside of
+       RISC OS, so search again without anything remembered */
+    hostfs_names_cache_flush();
+    error = hostfs_path_find(ro_path, host_pathname, object_info);
+  }
+
+  return error;
 }
 
 /* Search through the open_file[] array, and allocate an index.
@@ -1204,7 +1490,8 @@ hostfs_file_1_write_cat_info(ARMul_State *state)
                      new_pathname, sizeof(new_pathname),
                      state->Reg[2], state->Reg[3]);
 
-      if (rename(host_pathname, new_pathname)) {
+      /* The name only changes if the filetype does */
+      if (strcmp(host_pathname, new_pathname) != 0 && rename(host_pathname, new_pathname)) {
         /* TODO handle error in renaming */
       }
 
@@ -1647,6 +1934,7 @@ hostfs_cache_dir(const char *directory_name)
    * Fill in the cache_entries[] and cache_names[] arrays,
    *    resizing these dynamically if required.
    */
+  hostfs_statistics.directories++;
   d = opendir(directory_name);
   assert(d); /* FIXME */
 
@@ -1758,6 +2046,7 @@ hostfs_read_dir(ARMul_State *state, bool with_info, bool with_timestamp)
   /* Determine if we should use the cached directory contents or should re-read */
   if (!STREQ(host_pathname, cached_directory) || (state->Reg[4] == 0)) {
     hostfs_cache_dir(host_pathname);
+    strcpy(cached_directory, host_pathname);
   }
 
   {
@@ -1967,7 +2256,7 @@ hostfs_func_30_read_free_space32(ARMul_State *state)
   dbug_hostfs("\tRead free space 32\n");
   dbug_hostfs("\tr1 = 0x%08x (ptr to pathname of object on image)\n", state->Reg[1]);
 
-  (void) path_disk_info(HOSTFS_ROOT, &d);
+  (void) path_disk_info("hostfs", &d);
 
   /* If the disk size is >= 2GB, return it as 2GB-1 */
   if (d.size >= 0x80000000) {
@@ -1997,7 +2286,7 @@ hostfs_func_35_read_free_space64(ARMul_State *state)
   dbug_hostfs("\tRead free space 64\n");
   dbug_hostfs("\tr1 = 0x%08x (ptr to pathname of object on image)\n", state->Reg[1]);
 
-  (void) path_disk_info(HOSTFS_ROOT, &d);
+  (void) path_disk_info("hostfs", &d);
 
   state->Reg[0] = (uint32_t) d.free;
   state->Reg[1] = (uint32_t) (d.free >> 32);
@@ -2116,6 +2405,7 @@ hostfs_reset(void)
   unsigned i;
 
   hostfs_state = HOSTFS_STATE_UNREGISTERED;
+  hostfs_names_cache_flush();
 
   /* Close any open files */
   for (i = 1; i < (MAX_OPEN_FILES + 1); i++) {
@@ -2142,6 +2432,14 @@ hostfs(ARMul_State *state)
   if (state->Reg[9] == 0xffffffff) {
     hostfs_register(state);
     return;
+  }
+
+  hostfs_statistics.calls++;
+
+  names_cache_now = time(NULL);
+  names_cache_usable = hostfs_keeps_names(state);
+  if (!names_cache_usable) {
+    hostfs_names_cache_flush();
   }
 
   /* Other HostFS operations depend on the current registration state */

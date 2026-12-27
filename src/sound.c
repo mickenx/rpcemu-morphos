@@ -21,10 +21,12 @@
 /* Sound emulation */
 #include <assert.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "rpcemu.h"
 #include "mem.h"
 #include "iomd.h"
+#include "vidc20.h"
 
 #include "sound.h"
 
@@ -32,7 +34,10 @@ uint32_t soundaddr[4];
 static uint32_t samplefreq = 41666;
 int soundinited, soundlatch, soundcount;
 
-#define BUFFERLENSAMPLES (4410)
+/* Must be even, and at least the 2048 samples of the longest sound DMA buffer.
+   Larger values delay the sound more, smaller ones make gaps more likely. */
+#define BUFFERLENSAMPLES (2048)
+#define START_BUFFERS (3) /**< Buffers to fill before starting to play, at most 3 */
 #define BUFFERLENBYTES (BUFFERLENSAMPLES * 2)
 static int16_t bigsoundbuffer[4][BUFFERLENSAMPLES]; /**< Temp store, used to buffer
                                                       data between the emulated sound
@@ -50,9 +55,6 @@ sound_init(void)
 {
 	/* Call the platform code to create a thread for handing sound updates */
 	sound_thread_start();
-
-	/* The initial default sample rate for the Risc PC is not 44100 */
-	samplefreq = 41666;
 
 	/* Call the platform specific code to start the audio playing */
 	plt_sound_init(BUFFERLENBYTES);
@@ -113,7 +115,7 @@ sound_samplefreq_change(int newsamplefreq)
 void
 sound_irq_update(void)
 {
-	const uint32_t *ramp; /**< Pointer to which bank of RAM 'page' is in */
+	const int sound_16bit = vidc_sound_16bit();
         uint32_t page,start,end,temp;
         int offset = (iomd.sndstat & IOMD_DMA_STATUS_BUFFER) << 1;
         int len;
@@ -124,15 +126,17 @@ sound_irq_update(void)
         if (((bigsoundbufferhead + 1) & 3) == bigsoundbuffertail)
         {
                 soundcount += 4000;
-                // kick the sound thread to clear the list
-                sound_thread_wakeup();
                 return;
         }
-        page  = soundaddr[offset] & 0xFFFFF000; /** TODO This should also be & with phys_space_mask */
+        page  = soundaddr[offset] & 0xFFFFF000;
         start = soundaddr[offset] & 0xFF0;
         end   = (soundaddr[offset + 1] & 0xFF0) + 16;
         len   = (end - start) >> 2;
         soundlatch = (int) (((float) len / (float) samplefreq) * 2000000.0f);
+        if (soundlatch < 4000) {
+                /* Can't be faster than the 500 Hz this is called at */
+                soundlatch = 4000;
+        }
 
         iomd.irqdma.status |= IOMD_IRQDMA_SOUND_0;
         updateirqs();
@@ -140,18 +144,11 @@ sound_irq_update(void)
         iomd.sndstat |= (IOMD_DMA_STATUS_INTERRUPT | IOMD_DMA_STATUS_OVERRUN);
         iomd.sndstat ^= IOMD_DMA_STATUS_BUFFER; /* Swap between buffer A and B */
 
-	/* Handle sound data all over physical RAM */
-	if (page & 0x08000000) {
-		ramp =  ram1;
-	} else if (page & 0x04000000) {
-		ramp = ram01;
-	} else {
-		ramp = ram00;
-	}
-
         for (c = start; c < end; c += 4)
         {
-                temp = ramp[((c + page) & mem_rammask) >> 2];
+                /* 8-bit (VIDC10 compatible) sound isn't supported, and
+                   would be loud noise if played as 16-bit */
+                temp = sound_16bit ? mem_phys_read32(page + c) : 0;
                 bigsoundbuffer[bigsoundbufferhead][bigsoundpos++] = (temp & 0xFFFF); //^0x8000;
                 bigsoundbuffer[bigsoundbufferhead][bigsoundpos++] = (temp >> 16); //&0x8000;
                 if (bigsoundpos >= (BUFFERLENSAMPLES))
@@ -167,12 +164,17 @@ sound_irq_update(void)
 /**
  * Copy data from the temp store into the platform specific output sound buffer.
  *
- * Called from host platform-specific sound thread function.
- * @thread sound 
+ * Called from gentimerirq (iomd.c), and when there is a new buffer.
+ * @thread emulator
  */
 void
 sound_buffer_update(void)
 {
+	/* Start with some buffers in reserve, to have no gaps if we are delayed */
+	if (((bigsoundbufferhead - bigsoundbuffertail) & 3) < START_BUFFERS && plt_sound_idle()) {
+		return;
+	}
+
 	while (bigsoundbuffertail != bigsoundbufferhead) {
 		if(plt_sound_buffer_free() >= (BUFFERLENBYTES)) {
 			if (config.soundenabled) {

@@ -32,7 +32,6 @@
 #include "iomd.h"
 #include "ide.h"
 #include "arm.h"
-#define fatal printf
 /* FDC commands */
 enum {
 	FD_CMD_SPECIFY			= 0x03,
@@ -423,7 +422,7 @@ fdc_write(uint32_t addr, uint32_t val)
 		}
 
 		if (fdc.incommand) {
-			fatal("FDC already in command\n");
+			rpclog("FDC already in command\n");
 		}
 		fdc.incommand  = 1;
 		fdc.commandpos = 0;
@@ -497,7 +496,7 @@ fdc_write(uint32_t addr, uint32_t val)
 		default:
 			UNIMPLEMENTED("FDC command 2",
 				"Unknown command 0x%02x", fdc.command);
-			fatal("Bad FDC command %02X\n", val);
+			rpclog("Bad FDC command %02X\n", val);
 		}
 		break;
 
@@ -782,7 +781,7 @@ fdc_callback(void)
 			fdc.curparam  = 0;
 			break;
 		default:
-			fatal("Bad FormatTrack command pos %i", fdc.commandpos);
+			rpclog("Bad FormatTrack command pos %i\n", fdc.commandpos);
 		}
 		fdc.commandpos++;
 		break;
@@ -808,7 +807,7 @@ fdc_callback(void)
 			fdc.curparam  = 0;
 			break;
 		default:
-			fatal("Bad VerifyData command pos %i", fdc.commandpos);
+			rpclog("Bad VerifyData command pos %i\n", fdc.commandpos);
 		}
 		fdc.commandpos++;
 		break;

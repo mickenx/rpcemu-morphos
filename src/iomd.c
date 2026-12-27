@@ -260,9 +260,11 @@ void gentimerirq(void)
                 iomd.irqa.status |= IOMD_IRQA_TIMER_1;
                 updateirqs();
         }
-#if 0
         if (soundinited && sndon)
         {
+                /* Pass on what is waiting, as soon as there is room for it */
+                sound_buffer_update();
+
                 soundcount -= 4000;
                 if (soundcount<0)
                 {
@@ -271,7 +273,6 @@ void gentimerirq(void)
 //                        rpclog("soundcount now %i %i\n",soundcount,soundlatch);
                 }
         }
-#endif
         /* Update Podule interrupts */
         runpoduletimers(2); /* 2ms * 500 = 1 sec */
 }
@@ -499,17 +500,16 @@ iomd_write(uint32_t addr, uint32_t val)
         case IOMD_0x188_SD0CURB: /* Sound DMA 0 CurB */
         case IOMD_0x18C_SD0ENDB: /* Sound DMA 0 EndB */
                 // rpclog("Write sound DMA %08X %02X\n",addr,val);
-              //  iomd.sndstat &= IOMD_DMA_STATUS_BUFFER;
-               // iomd.irqdma.status &= ~IOMD_IRQDMA_SOUND_0;
-                //updateirqs();
-                //soundaddr[(addr>>2)&3]=val;
+                iomd.sndstat &= IOMD_DMA_STATUS_BUFFER;
+                iomd.irqdma.status &= ~IOMD_IRQDMA_SOUND_0;
+                updateirqs();
+                soundaddr[(addr >> 2) & 3] = val;
                 // rpclog("Buffer A start %08X len %08X\nBuffer B start %08X len %08X\n",
                 // soundaddr[0],(soundaddr[1]-soundaddr[0])&0xFFC,soundaddr[2],
                 // (soundaddr[3]-soundaddr[2])&0xFFC);
                 return;
         case IOMD_0x190_SD0CR: /* Sound DMA 0 Control */
 // rpclog("Write sound CTRL %08X %02X\n",addr,val);
-#if 0
                 if (val&0x80)
                 {
                         iomd.sndstat = IOMD_DMA_STATUS_INTERRUPT |
@@ -519,7 +519,6 @@ iomd_write(uint32_t addr, uint32_t val)
                         updateirqs();
                 }
                 sndon=val&0x20;
-#endif
                 return;
 
         case IOMD_0x1C0_CURSCUR: /* Cursor DMA Current */

@@ -91,6 +91,8 @@ static struct {
 	uint8_t		command;
 
 	PS2Queue	queue;
+	int		unfinished;	/**< Number of bytes sent of a key code that hasn't been read completely yet */
+	int		lastbyte;	/**< Non-zero if the last of those bytes ends the key code */
 
 	int		keys2[128];
 
@@ -287,6 +289,16 @@ keyboard_data_write(uint8_t v)
 {
 	switch (v) {
 	case KBD_CMD_RESET:
+		/* A keyboard forgets waiting key codes when it is reset. Otherwise the
+		   rest of a half sent key release would look like a key press. */
+		kbd.queue.rptr = 0;
+		kbd.queue.wptr = 0;
+		kbd.queue.count = 0;
+		kbd.unfinished = 0;
+		kbd.lastbyte = 0;
+		kbd.command = 0;
+		kbd.stat &= ~PS2_CONTROL_RX_FULL;
+		keyboard_irq_rx_lower();
 		kbd.reset = 2;
 		kcallback = 4 * 4;
 		break;
@@ -349,6 +361,9 @@ keyboard_callback_rpcemu(void)
                 kbd.reset = 0;
                 kbd.stat = PS2_CONTROL_TX_EMPTY;
                 keyboard_irq_tx_raise();
+                if (kbd.command == 0xfe) {
+                        kcallback = 20; /* Carry on with the waiting key codes */
+                }
 
         } else if (kbd.reset == 2) {
                 kbd.reset = 3;
@@ -400,10 +415,33 @@ keyboard_callback_rpcemu(void)
 		keyboardsend(KBD_REPLY_ACK);
 		kcallback = 0;
 		kbd.command = 0;
+		/* If the command came in the middle of a key code, send that code again
+		   from its start */
+		if (q->count + kbd.unfinished <= PS2_QUEUE_SIZE) {
+			q->rptr = (q->rptr + PS2_QUEUE_SIZE - kbd.unfinished) % PS2_QUEUE_SIZE;
+			q->count += kbd.unfinished;
+		}
+		kbd.unfinished = 0;
+		kbd.lastbyte = 0;
+		if (q->count > 0) {
+			/* Carry on with the waiting key codes once the reply has been read */
+			kbd.command = 0xfe;
+		}
 		break;
 
 	case 0xfe:
 		//printf("kbd 0xfe\n");
+		if (kbd.stat & PS2_CONTROL_RX_FULL) {
+			/* Don't overwrite a byte that hasn't been read yet,
+			   keyboard_data_read() will call us again */
+			break;
+		}
+		if (q->count > 0) {
+			const uint8_t next = q->data[q->rptr];
+
+			kbd.unfinished++;
+			kbd.lastbyte = (next != 0xe0 && next != 0xf0);
+		}
 		keyboardsend(ps2_read_data(q));
 		kcallback = 0;
 		if (q->count == 0) {
@@ -434,6 +472,10 @@ keyboard_data_read(void)
 {
 	keyboard_irq_rx_lower();
 	kbd.stat &= ~PS2_CONTROL_RX_FULL;
+	if (kbd.lastbyte) {
+		kbd.unfinished = 0;
+		kbd.lastbyte = 0;
+	}
 	if (kbd.command == 0xfe) {
 		kcallback = 5 * 4;
 	}
@@ -580,7 +622,7 @@ mouse_data_write(uint8_t val)
                         break;
 
                 default:
-                        fatal("Bad mouse command %02X\n", val);
+                        rpclog("Bad mouse command %02X\n", val);
                 }
         }
 }

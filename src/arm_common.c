@@ -20,6 +20,8 @@
 
 /* arm_common.c - sections of code that are shared between the interpreted and dynarec builds */
 
+#include <sys/time.h>
+
 #include <stdint.h>
 
 #include "rpcemu.h"
@@ -29,6 +31,7 @@
 #include "mem.h"
 #include "keyboard.h"
 #include "hostfs.h"
+#include "jit-ppc.h"
 
 #ifdef RPCEMU_NETWORKING
 #include "network.h"
@@ -260,6 +263,20 @@ arm_ldrsb(uint32_t opcode)
 }
 
 /**
+ * Does a LDM/STM transfer at least one register, all within the same page?
+ *
+ * @param addr   Address of the first register
+ * @param opcode Opcode of instruction being emulated
+ */
+static inline int
+arm_same_page(uint32_t addr, uint32_t opcode)
+{
+	const uint32_t size = arm_ldm_stm_offset(opcode);
+
+	return size != 0 && (addr & 0xfff) + size <= 0x1000;
+}
+
+/**
  * Perform a Store Multiple register operation when the S flag is clear.
  *
  * @param opcode    Opcode of instruction being emulated
@@ -276,6 +293,27 @@ arm_store_multiple(uint32_t opcode, uint32_t address, uint32_t writeback)
 	orig_base = arm.reg[RN];
 
 	addr = address & ~3;
+
+	/* The common case: all registers go to one page that can be written directly,
+	   so that there can't be a Data Abort */
+	if (arm_same_page(addr, opcode) && !(vwaddrl[addr >> 12] & 3) &&
+	    arm.stm_writeback_at_end)
+	{
+		uint32_t *dest = (uint32_t *) (addr + vwaddrl[addr >> 12]);
+		uint32_t list = opcode & 0x7fff;
+
+		while (list != 0) {
+			*dest++ = arm.reg[__builtin_ctz(list)];
+			list &= list - 1;
+		}
+		if (opcode & (1 << 15)) {
+			*dest = arm.reg[15] + arm.r15_diff;
+		}
+		if ((opcode & (1 << 21)) && (RN != 15)) {
+			arm.reg[RN] = writeback;
+		}
+		return;
+	}
 
 	/* Store first register */
 	mask = 1;
@@ -439,6 +477,23 @@ arm_load_multiple(uint32_t opcode, uint32_t address, uint32_t writeback)
 		arm.reg[RN] = writeback;
 	}
 
+	/* The common case: all registers come from one page that can be read directly,
+	   so that there can't be a Data Abort */
+	if (arm_same_page(addr, opcode) && !(vraddrl[addr >> 12] & 1)) {
+		const uint32_t *src = (const uint32_t *) (addr + vraddrl[addr >> 12]);
+		uint32_t list = opcode & 0x7fff;
+
+		while (list != 0) {
+			arm.reg[__builtin_ctz(list)] = *src++;
+			list &= list - 1;
+		}
+		if (opcode & (1 << 15)) {
+			arm.reg[15] = (arm.reg[15] & ~arm.r15_mask) |
+			              ((*src + 4) & arm.r15_mask);
+		}
+		return;
+	}
+
 	/* Load registers up to R14 */
 	mask = 1;
 	for (c = 0; c < 15; c++) {
@@ -557,6 +612,38 @@ data_abort:
 
 #if 1//ifndef TEST
 /**
+ * Is a SWI only for the emulated system, so that opSWI() does nothing special?
+ *
+ * @param opcode Opcode of instruction being emulated
+ */
+int
+arm_swi_is_ordinary(uint32_t opcode)
+{
+	uint32_t swinum = opcode & 0xdffff;
+
+	if (swinum == SWI_OS_CallASWI) {
+		swinum = arm.reg[10] & 0xdffff;
+	} else if (swinum == SWI_OS_CallASWIR12) {
+		swinum = arm.reg[12] & 0xdffff;
+	}
+
+	switch (swinum) {
+	case SWI_OS_Byte:
+	case SWI_OS_Mouse:
+		return !mousehack;
+	case SWI_OS_Word:
+		return arm.reg[0] != 21;
+	case SWI_Portable_ReadFeatures:
+	case SWI_Portable_Idle:
+		return !config.cpu_idle;
+	case ARCEM_SWI_HOSTFS:
+	case ARCEM_SWI_NETWORK:
+		return 0;
+	}
+	return 1;
+}
+
+/**
  * Handler for SWI instructions; includes all the emulator specific SWIs as
  * well as the standard SWI interface of raising an exception.
  *
@@ -625,7 +712,22 @@ opSWI(uint32_t opcode)
 		ARMul_State state;
 
 		state.Reg = arm.reg;
-		hostfs(&state);
+		if (jit_stats) {
+			struct timeval start, end;
+			const uint32_t type = arm.reg[9] & 7;
+			int64_t us;
+
+			gettimeofday(&start, NULL);
+			hostfs(&state);
+			gettimeofday(&end, NULL);
+			us = (int64_t) (end.tv_sec - start.tv_sec) * 1000000 +
+			     end.tv_usec - start.tv_usec;
+			hostfs_statistics.time += us;
+			hostfs_statistics.type[type].time += us;
+			hostfs_statistics.type[type].calls++;
+		} else {
+			hostfs(&state);
+		}
 
 	}
 #ifdef RPCEMU_NETWORKING

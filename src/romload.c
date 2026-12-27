@@ -24,16 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <dirent.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-
 #include "rpcemu.h"
 #include "mem.h"
 #include "romload.h"
-
-#define MAXROMS 16 /**< Allow up to this many files for a romimage to be broken up into */
 
 /* Website with help on finding romimages */
 #define ROM_WEB_SITE "http://www.marutan.net/rpcemu"
@@ -92,145 +85,51 @@ romload_patch(void)
 }
 
 /**
- * qsort comparison function for alphabetical sorting of
- *  C char *pointers. From the qsort() manpage
- *
- * @param p1 First item to compare
- * @param p2 Second item to compare
- * @return Integer less than, equal to, or greater than zero
+ * Load the ROM image, calls fatal() on error.
  */
-static int cmpstringp(const void *p1, const void *p2)
+void
+loadroms(void)
 {
-        /* The actual arguments to this function are "pointers to
-           pointers to char", so assign to variables of this type.
-           Then we dereference as we pass them to strcmp(). */
+	static const char filename[] = "roms/riscos.rom";
+	FILE *f;
+	long len;
+	int pos;
+	int c;
 
-        const char * const *pstr1 = p1;
-        const char * const *pstr2 = p2;
-
-        return strcmp(*pstr1, *pstr2);
-}
-
-/**
- * Load the ROM images, calls fatal() on error.
- */
-void loadroms(void)
-{
-        int number_of_files = 0;
-        int c;
-        int pos = 0;
-        const char *dirname = "./";
-        char *romfilenames[MAXROMS];
-	char romdirectory[512];
-	DIR *dir;
-	const struct dirent *d;
-
-	/* Build rom directory path */
-	//snprintf(romdirectory, sizeof(romdirectory), "%s%s/", rpcemu_get_datadir(), dirname);
-
-	/* Scan directory for ROM files */
-	dir = opendir("roms"); //romdirectory);
-	if (dir != NULL) {
-		while ((d = readdir(dir)) != NULL && number_of_files < MAXROMS) {
-			//const char *ext = rpcemu_file_get_extension(d->d_name);
-			char filepath[512];
-			struct stat buf;
-			printf("filename: %s\n",d->d_name);
-			//snprintf(filepath, sizeof(filepath), "%s%s", romdirectory, d->d_name);
-			strcpy(filepath,d->d_name);
-			if (strcmp(d->d_name,"riscos.rom")) {
-			if (stat(filepath, &buf) == 0) {
-				/* Skip directories or files with a .txt extension or starting with '.' */
-				//if (S_ISREG(buf.st_mode) && (strcasecmp(ext, "txt") != 0) && d->d_name[0] != '.') {
-					romfilenames[number_of_files] = strdup(d->d_name);
-					if (romfilenames[number_of_files] == NULL) {
-						fatal("Out of memory in loadroms()");
-					}
-					number_of_files++;
-				//}
-			}
-		}
-		}
-		closedir(dir);
-	} else {
-		fatal("Could not open ROM files directory '%s': %s\n",
-		      romdirectory, strerror(errno));
+	f = fopen(filename, "rb");
+	if (f == NULL) {
+		fatal("Can't open ROM file '%s': %s\n\n" ROM_WEB_SITE_STRING,
+		      filename, strerror(errno));
 	}
 
-        /* Empty directory? or only .txt files? */
-        if (number_of_files == 0) {
-                fatal("Could not load ROM files from directory '%s'\n\n"
-                      ROM_WEB_SITE_STRING "\n",
-                      dirname);
-        }
+	/* Calculate file size */
+	if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 0) {
+		fatal("Error reading size of ROM file '%s': %s", filename, strerror(errno));
+	}
+	rewind(f);
 
-        /* Sort filenames into alphabetical order */
-        qsort(romfilenames, number_of_files, sizeof(char *), cmpstringp);
-	printf("number files: %d\n",number_of_files);
-		number_of_files=1;
-        /* Load files */
-        for (c = 0; c < number_of_files; c++) {
-                FILE *f;
-                long len;
-                char filepath[512];
-		//if (!strcmp(romfilenames[c],"riscos.rom")) {
-                //snprintf(filepath, sizeof(filepath), "%s%s", romdirectory, romfilenames[c]);
-		//strcpy(filepath,romfilenames[c]);
-		strcpy(filepath,"roms/riscos.rom");
-		printf("filepath: %s\n",filepath);
-                f = fopen(filepath, "rb");
-                if (f == NULL) {
-                        fatal("Can't open ROM file '%s': %s", filepath,
-                              strerror(errno));
-                }
+	/* Reject ROMs that are not sensible sizes
+	 * Allow 2MB (RISC OS 3.50)
+	 *       4MB (RISC OS 3.60 -> Half way through Select)
+	 *       6MB (Later Select)
+	 *       8MB (Current maximum)
+	 */
+	if (len != (2 * 1024 * 1024) && len != (4 * 1024 * 1024)
+	    && len != (6 * 1024 * 1024) && len != (8 * 1024 * 1024))
+	{
+		fatal("ROM file '%s' has an unsupported size: expecting 2MB, 4MB, 6MB or 8MB, got %ld bytes",
+		      filename, len);
+	}
 
-                /* Calculate file size */
-                //fseek(f, 0, SEEK_END);
-                len = 4194304 ;//ftell(f);
+	/* Read file data, anything after it reads as zero */
+	memset(romb, 0, ROMSIZE);
+	if (fread(romb, 1, (size_t) len, f) != (size_t) len) {
+		fatal("Error reading from ROM file '%s'", filename);
+	}
+	fclose(f);
+	pos = (int) len;
 
-                if (len < 0) {
-                        fatal("Error reading size of ROM file '%s': %s",
-                              romfilenames[c], strerror(errno));
-                }
-
-                if (len > ROMSIZE || pos + len > ROMSIZE) {
-                        fatal("ROM files larger than 8MB");
-                }
-
-                /* Read file data */
-                //rewind(f);
-		printf("fread1\n");
-                if (fread(&romb[pos], (size_t) len, 1, f) != 1) {
-                        printf("Error reading from ROM file '%s'\n",
-                              romfilenames[c]);
-                }
-
-		printf("fread2\n");
-                fclose(f);
-
-		printf("fclose\n");
-		printf("romload: Loaded '%s' %ld bytes\n", romfilenames[c], len);
-
-                pos += len;
-		
-                /* Free up filename allocated earlier */
-                //free(romfilenames[c]);
-		//}
-        }
-
-        /* Reject ROMs that are not sensible sizes
-         * Allow 2MB (RISC OS 3.50)
-         *       4MB (RISC OS 3.60 -> Half way through Select)
-         *       6MB (Later Select)
-         *       8MB (Current maximum)
-         */
-        if (pos != (2 * 1024 * 1024) && pos != (4 * 1024 * 1024)
-            && pos != (6 * 1024 * 1024) && pos != (8 * 1024 * 1024))
-        {
-                fatal("ROM Image of unsupported size: expecting 2MB, 4MB, 6MB or 8MB, got %d bytes", pos);
-        }
-
-	printf("romload: Total ROM size %d MB\n", pos / 1048576);
+	printf("romload: Loaded '%s', %d MB\n", filename, pos / 1048576);
 
 #ifdef _RPCEMU_BIG_ENDIAN
 	/* Endian swap */

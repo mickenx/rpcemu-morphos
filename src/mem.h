@@ -24,7 +24,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "rpcemu.h"
-#define fatal printf
 #define rpclog printf
 extern uint32_t mem_phys_read32(uint32_t addr);
 

@@ -24,6 +24,7 @@
 #include "rpcemu.h"
 #include "vidc20.h"
 #include "mem.h"
+#include "jit-ppc.h"
 #include "iomd.h"
 #include "ide.h"
 #include "arm.h"
@@ -40,13 +41,13 @@ Config config = {
         NULL,                   /* macaddress */
         NULL,                   /* bridgename */
         0,                      /* refresh */
-        0,                      /* soundenabled */
+        1,                      /* soundenabled */
         0,                      /* cdromenabled */
         0,                      /* cdromtype  -- Only used on Windows build */
         "",                     /* isoname */
         0,                      /* mousehackon */
         0,                      /* mousetwobutton */
-        NetworkType_Off,        /* network_type */
+        NetworkType_NAT,        /* network_type */
         0,                      /* cpu_idle */
         1,                      /* show_fullscreen_message */
         NULL,                   /* network_capture */
@@ -184,6 +185,7 @@ vwadd(uint32_t a, const void *v, uint32_t f, uint32_t p)
 	/* Invalidate all code blocks on this page, so that any blocks on this
 	   page are forced to be recompiled */
 	cacheclearpage(a >> 12);
+	jit_page_written((uintptr_t) v + (a & ~0xfffu));
 	if (vwaddrls[vwaddrlpos] != 0xffffffff) {
 		vwaddrl[vwaddrls[vwaddrlpos]] = 0xffffffff;
 	}

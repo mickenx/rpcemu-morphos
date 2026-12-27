@@ -29,6 +29,9 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 
+#include <dos/dos.h>
+#include <proto/dos.h>
+
 #include "rpcemu.h"
 #include "mem.h"
 #include "sound.h"
@@ -47,19 +50,31 @@
 int
 path_disk_info(const char *path, disk_info *d)
 {
-	/*struct statvfs s;
-	int ret;
+	struct InfoData info __attribute__((aligned(8)));
+	BPTR lock;
+	LONG ok = 0;
 
-	assert(path != NULL);
-	assert(d != NULL);
+	d->size = 0;
+	d->free = 0;
 
-	if ((ret = statvfs(path, &s)) != 0) {
+	lock = Lock((STRPTR) path, SHARED_LOCK);
+	if (lock) {
+		ok = Info(lock, &info);
+		UnLock(lock);
+	}
+	if (!ok) {
 		return 0;
 	}
 
-	d->size = (uint64_t) s.f_blocks * (uint64_t) s.f_frsize;
-	d->free = (uint64_t) s.f_bavail * (uint64_t) s.f_frsize;
-*/
+	/* The fields are LONG, but block counts can use all 32 bits */
+	const uint32_t blocks = (uint32_t) info.id_NumBlocks;
+	const uint32_t used   = (uint32_t) info.id_NumBlocksUsed;
+	const uint32_t bytes  = (uint32_t) info.id_BytesPerBlock;
+
+	d->size = (uint64_t) blocks * bytes;
+	if (used < blocks) {
+		d->free = (uint64_t) (blocks - used) * bytes;
+	}
 	return 1;
 }
 

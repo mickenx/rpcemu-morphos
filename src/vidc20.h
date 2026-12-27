@@ -48,6 +48,9 @@ extern void vidcendthread(void);
 extern void vidcwakeupthread(void);
 extern int vidctrymutex(void);
 extern void vidcreleasemutex(void);
+extern void vidc_request_resize(int x, int y);
+extern void vidc_request_redraw(void);
+extern int vidc_sound_16bit(void);
 
 extern uint8_t *dirtybuffer;
 

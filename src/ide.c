@@ -538,7 +538,7 @@ void writeide(uint16_t addr, uint8_t val)
                         ide.pos=0;
                         return;
                 }
-                fatal("Bad IDE command %02X\n", val);
+                rpclog("Bad IDE command %02X\n", val);
                 return;
 
         case 0x3F6: /* Device control */
