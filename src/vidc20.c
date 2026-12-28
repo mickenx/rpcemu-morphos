@@ -146,10 +146,16 @@ static void
 video_update(int yl, int yh)
 {
 	/* The rows of the bitmap are current_sizex pixels long, whatever the size
-	   of the MUI object. Only draw the part that fits inside the object. */
+	   of the MUI object or the screen. Only draw the part that fits. */
 	const int stride = current_sizex * 4;
 	int width = current_sizex;
 	int lines;
+	int left, top, max_width, max_height;
+
+	/* The window is closed for a moment when swapping to or from fullscreen */
+	if (!display_get_area(current_sizex, current_sizey, &left, &top, &max_width, &max_height)) {
+		return;
+	}
 
 	if (yl < 0) {
 		yl = 0;
@@ -157,11 +163,11 @@ video_update(int yl, int yh)
 	if (yh > current_sizey) {
 		yh = current_sizey;
 	}
-	if (yh > _mheight(MyObj)) {
-		yh = _mheight(MyObj);
+	if (yh > max_height) {
+		yh = max_height;
 	}
-	if (width > _mwidth(MyObj)) {
-		width = _mwidth(MyObj);
+	if (width > max_width) {
+		width = max_width;
 	}
 	lines = yh - yl;
 	if (lines <= 0 || width <= 0) {
@@ -169,7 +175,7 @@ video_update(int yl, int yh)
 	}
 
 	WritePixelArray((uint8_t *) rofb + yl * stride, 0, 0, stride, _rp(MyObj),
-	                _mleft(MyObj), _mtop(MyObj) + yl, width, lines, RECTFMT_ARGB);
+	                left, top + yl, width, lines, RECTFMT_ARGB);
 }
 
 void

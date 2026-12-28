@@ -169,6 +169,7 @@ typedef enum {
 #define MUIM_RPCEmu_Resize (TAG_USER | 0x52500001) /* Fit the window to a new screen mode */
 #define MUIM_RPCEmu_Reset  (TAG_USER | 0x52500002) /* Reset the emulated machine */
 #define MUIM_RPCEmu_Mips   (TAG_USER | 0x52500003) /* Show a new MIPS value */
+#define MUIM_RPCEmu_Fullscreen (TAG_USER | 0x52500004) /* Swap between window and fullscreen */
 
 struct MUIP_RPCEmu_Resize { ULONG MethodID; LONG width; LONG height; };
 
@@ -362,6 +363,9 @@ show_fatal_message(void)
 	}
 }
 
+static void display_close(void);
+static void window_forget(void);
+
 /**
  * Report an error it isn't possible to continue after, and stop the emulator.
  * May be called from any of our threads. Never returns.
@@ -396,10 +400,322 @@ fatal(const char *format, ...)
 
 	stop_threads();
 	show_fatal_message();
-	set(window,MUIA_Window_Open,FALSE);
+	display_close();
+	window_forget();
 	MUI_DisposeObject(app);
 	MUI_DeleteCustomClass(mcc);
 	exit(20);
+}
+
+
+/***************************************************************************/
+/* Window and fullscreen mode                                              */
+/***************************************************************************/
+
+/* All of this is only changed by the main task. The video thread reads
+   display_ready and fullscreen_screen while it holds video_mutex, so the main
+   task must hold it as well when it changes them. */
+static BOOL display_ready = TRUE;               /* The window is open, it may be drawn in */
+static struct Screen *fullscreen_screen = NULL; /* Our own screen, NULL in window mode */
+static int picture_width = 640;                 /* Size of the current screen mode of RISC OS */
+static int picture_height = 480;
+static APTR toolbar;                            /* The row with the Reset button and the MIPS */
+
+/* The way back to window mode */
+static struct Screen *window_screen = NULL;     /* The screen the window was on */
+static BOOL window_screen_locked = FALSE;
+static LONG window_left, window_top;
+static LONG window_max_width, window_max_height; /* Largest picture that fits on that screen */
+
+/* Set after fullscreen mode: the object then has exactly the size of the
+   picture. MUI remembers the size of the fullscreen window, and if the window
+   gets its size only after it is opened again, the layout stays that of the
+   fullscreen window: the bottom of the picture was missing. */
+static BOOL window_fixed_size = FALSE;
+
+/**
+ * Where to draw the picture, in the coordinates of the window. In fullscreen
+ * mode it is in the middle of the screen.
+ *
+ * thread: main, or any thread that holds video_mutex
+ *
+ * @param picture_w Size of the picture
+ * @param picture_h
+ * @param left      Filled in with the position of the picture
+ * @param top
+ * @param width     Filled in with the space there is for it
+ * @param height
+ * @return 0 if it is not possible to draw now
+ */
+int
+display_get_area(int picture_w, int picture_h, int *left, int *top, int *width, int *height)
+{
+	if (!display_ready)
+	{
+		return 0;
+	}
+	if (fullscreen_screen != NULL)
+	{
+		*left = (fullscreen_screen->Width - picture_w) / 2;
+		*top = (fullscreen_screen->Height - picture_h) / 2;
+		if (*left < 0)
+		{
+			*left = 0;
+		}
+		if (*top < 0)
+		{
+			*top = 0;
+		}
+		*width = fullscreen_screen->Width - *left;
+		*height = fullscreen_screen->Height - *top;
+	}
+	else
+	{
+		*left = _mleft(MyObj);
+		*top = _mtop(MyObj);
+		*width = _mwidth(MyObj);
+		*height = _mheight(MyObj);
+	}
+	return 1;
+}
+
+/**
+ * Let the video thread draw in the window, or wait until it has stopped.
+ */
+static void
+display_set_ready(BOOL ready, struct Screen *screen)
+{
+	pthread_mutex_lock(&video_mutex);
+	display_ready = ready;
+	fullscreen_screen = screen;
+	pthread_mutex_unlock(&video_mutex);
+}
+
+/**
+ * Open a screen for the current screen mode of RISC OS.
+ *
+ * @param desktop The screen of the window
+ * @return NULL if there is no screen the picture fits on
+ */
+static struct Screen *
+fullscreen_open_screen(struct Screen *desktop)
+{
+	ULONG modes[2];
+	int i;
+
+	modes[0] = BestCModeIDTags(CYBRBIDTG_NominalWidth, picture_width,
+	                           CYBRBIDTG_NominalHeight, picture_height,
+	                           CYBRBIDTG_Depth, GetCyberMapAttr(desktop->RastPort.BitMap, CYBRMATTR_DEPTH),
+	                           TAG_DONE);
+	modes[1] = GetVPModeID(&desktop->ViewPort); /* If there is nothing better */
+
+	for (i = 0; i < 2; i++)
+	{
+		struct Screen *screen;
+
+		if (modes[i] == (ULONG) INVALID_ID)
+		{
+			continue;
+		}
+		screen = OpenScreenTags(NULL,
+		                        SA_Title,     (ULONG) "RPCEmu",
+		                        SA_ShowTitle, FALSE,
+		                        SA_DisplayID, modes[i],
+		                        SA_Quiet,     TRUE,
+		                        TAG_DONE);
+		if (screen == NULL)
+		{
+			continue;
+		}
+		if (screen->Width >= picture_width && screen->Height >= picture_height)
+		{
+			printf("Fullscreen: %dx%d for a picture of %dx%d\n",
+			       screen->Width, screen->Height, picture_width, picture_height);
+			return screen;
+		}
+		CloseScreen(screen);
+	}
+	printf("Fullscreen: no screen mode for %dx%d\n", picture_width, picture_height);
+	return NULL;
+}
+
+/**
+ * Remember where the window is, and keep its screen from being closed while the
+ * window is on ours.
+ */
+static void
+window_remember(struct Window *w)
+{
+	struct List *list;
+	struct PubScreenNode *node;
+	char name[MAXPUBSCREENNAME + 1] = "";
+
+	window_screen = w->WScreen;
+	window_left = w->LeftEdge;
+	window_top = w->TopEdge;
+	window_max_width = window_screen->Width - (w->Width - _mwidth(MyObj));
+	window_max_height = window_screen->Height - (w->Height - _mheight(MyObj));
+
+	list = LockPubScreenList();
+	for (node = (struct PubScreenNode *) list->lh_Head; node->psn_Node.ln_Succ != NULL;
+	     node = (struct PubScreenNode *) node->psn_Node.ln_Succ)
+	{
+		if (node->psn_Screen == window_screen && node->psn_Node.ln_Name != NULL)
+		{
+			strncpy(name, node->psn_Node.ln_Name, sizeof(name) - 1);
+		}
+	}
+	UnlockPubScreenList();
+	window_screen_locked = (name[0] != '\0' && LockPubScreen((STRPTR) name) != NULL);
+}
+
+/**
+ * Close the window, and the screen if there is one. The video thread doesn't
+ * draw any more after this.
+ */
+static void
+display_close(void)
+{
+	struct Screen *screen = fullscreen_screen;
+
+	display_set_ready(FALSE, NULL);
+	set(window, MUIA_Window_Open, FALSE);
+	win = NULL;
+	if (screen != NULL)
+	{
+		/* MUI must not use the screen any more when it is closed */
+		set(window, MUIA_Window_Screen, window_screen);
+		CloseScreen(screen);
+	}
+}
+
+/**
+ * The window is on its own screen again, or the program ends.
+ */
+static void
+window_forget(void)
+{
+	if (window_screen_locked)
+	{
+		UnlockPubScreen(NULL, window_screen);
+		window_screen_locked = FALSE;
+	}
+}
+
+/**
+ * Open the window again, on the given screen or in window mode if that is NULL.
+ *
+ * @return FALSE if that isn't possible
+ */
+static BOOL
+display_open(struct Screen *screen)
+{
+	const BOOL full = (screen != NULL);
+
+	/* Not ready to be drawn in yet, but the size limits depend on the mode */
+	display_set_ready(FALSE, screen);
+	window_fixed_size = !full;
+
+	set(toolbar, MUIA_ShowMe, !full);
+	SetAttrs(window,
+	         MUIA_Window_Screen,      full ? screen : window_screen,
+	         MUIA_Window_Borderless,  full,
+	         MUIA_Window_DragBar,     !full,
+	         MUIA_Window_CloseGadget, !full,
+	         MUIA_Window_DepthGadget, !full,
+	         MUIA_Window_Title,       full ? NULL : "RPCEmu for MorphOS",
+	         MUIA_Window_LeftEdge,    full ? 0 : window_left,
+	         MUIA_Window_TopEdge,     full ? 0 : window_top,
+	         full ? MUIA_Window_Width : TAG_IGNORE,  full ? screen->Width : 0,
+	         full ? MUIA_Window_Height : TAG_IGNORE, full ? screen->Height : 0,
+	         TAG_DONE);
+	set(window, MUIA_Window_Open, TRUE);
+	get(window, MUIA_Window_Window, &win);
+	if (win == NULL)
+	{
+		return FALSE;
+	}
+
+	if (full)
+	{
+		/* MUI may have remembered another size for the window */
+		if (win->LeftEdge != 0 || win->TopEdge != 0 ||
+		    win->Width != screen->Width || win->Height != screen->Height)
+		{
+			ChangeWindowBox(win, 0, 0, screen->Width, screen->Height);
+		}
+		ActivateWindow(win);
+	}
+	else
+	{
+		window_forget();
+	}
+
+	display_set_ready(TRUE, screen);
+	if (!full)
+	{
+		SetAttrs(window, MUIA_Window_LeftEdge, window_left,
+		         MUIA_Window_TopEdge, window_top, TAG_DONE);
+	}
+	vidc_request_redraw(); /* What was drawn until now is lost */
+	return TRUE;
+}
+
+/**
+ * Swap between window and fullscreen mode, or fit the fullscreen mode to a new
+ * screen mode of RISC OS. Goes to window mode if fullscreen isn't possible.
+ *
+ * thread: main
+ */
+static void
+display_switch(BOOL full)
+{
+	struct Screen *screen;
+
+	if (win == NULL)
+	{
+		return;
+	}
+	if (fullscreen_screen == NULL)
+	{
+		if (!full)
+		{
+			return;
+		}
+		window_remember(win);
+	}
+
+	/* The release of these goes to a window that doesn't exist any more */
+	key_event_put(KEY_RELEASE_ALL);
+	mouse_mouse_release(1 | MOUSE_ADJUST | MOUSE_MENU);
+
+	screen = full ? fullscreen_open_screen(window_screen) : NULL;
+	if (full && screen == NULL && fullscreen_screen == NULL)
+	{
+		/* Just stay in the window */
+		window_forget();
+		DisplayBeep(window_screen);
+		return;
+	}
+
+	display_close();
+	if (display_open(screen))
+	{
+		return;
+	}
+	if (screen != NULL)
+	{
+		fullscreen_screen = screen;
+		display_close();
+		if (display_open(NULL))
+		{
+			return;
+		}
+	}
+
+	/* Nothing to see and no way to continue */
+	printf("Could not open the window again.\n");
+	DoMethod(app, MUIM_Application_ReturnID, MUIV_Application_ReturnID_Quit);
 }
 
 
@@ -462,6 +778,28 @@ SAVEDS ULONG mAskMinMax(struct IClass *cl,Object *obj,struct MUIP_AskMinMax *msg
 	msg->MinMaxInfo->DefHeight += 400; //480;
 	msg->MinMaxInfo->MaxHeight += 1080;
 
+	if (fullscreen_screen != NULL)
+	{
+		/* As large as the screen, whatever its size is */
+		msg->MinMaxInfo->DefWidth  = MAX(msg->MinMaxInfo->DefWidth, fullscreen_screen->Width);
+		msg->MinMaxInfo->DefHeight = MAX(msg->MinMaxInfo->DefHeight, fullscreen_screen->Height);
+		msg->MinMaxInfo->MaxWidth  = MUI_MAXMAX;
+		msg->MinMaxInfo->MaxHeight = MUI_MAXMAX;
+	}
+	else if (window_fixed_size)
+	{
+		/* The window can't be larger than its screen */
+		const LONG width = MAX(100, MIN(picture_width, window_max_width));
+		const LONG height = MAX(40, MIN(picture_height, window_max_height));
+
+		msg->MinMaxInfo->MinWidth  += width - 100; /* Added above */
+		msg->MinMaxInfo->DefWidth   = msg->MinMaxInfo->MinWidth;
+		msg->MinMaxInfo->MaxWidth   = msg->MinMaxInfo->MinWidth;
+		msg->MinMaxInfo->MinHeight += height - 40;
+		msg->MinMaxInfo->DefHeight  = msg->MinMaxInfo->MinHeight;
+		msg->MinMaxInfo->MaxHeight  = msg->MinMaxInfo->MinHeight;
+	}
+
 	return(0);
 }
 
@@ -494,6 +832,12 @@ SAVEDS ULONG mDraw(struct IClass *cl,Object *obj,struct MUIP_Draw *msg)
 	** if MADF_DRAWOBJECT isn't set, we shouldn't draw anything.
 	** MUI just wanted to update the frame or something like that.
 	*/
+
+	/* The picture may be smaller than the screen, black is around it */
+	if (fullscreen_screen != NULL)
+	{
+		FillPixelArray(_rp(obj), 0, 0, _window(obj)->Width, _window(obj)->Height, 0);
+	}
 
 	/* The background may have been drawn over the picture. Only the video
 	   thread draws the picture, so ask for it instead of doing it here. */
@@ -529,6 +873,8 @@ SAVEDS ULONG mCleanup(struct IClass *cl,Object *obj,Msg msg)
 SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput *msg)
 {
 	#define _between(a,x,b) ((x)>=(a) && (x)<=(b))
+	/* In fullscreen mode everything is for RISC OS */
+	#define _isinpicture(x,y) (fullscreen_screen != NULL || _isinobject((x),(y)))
 	#define _isinobject(x,y) (_between(_mleft(obj),(x),_mright(obj)) && _between(_mtop(obj),(y),_mbottom(obj)))
 	struct IntuiMessage * imsg;
 	struct Data *data = INST_DATA(cl,obj);
@@ -545,9 +891,20 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
        case IDCMP_RAWKEY:
             {
                 printf("key: 0x%x\n",imsg->Code);
+                /* Left Alt + Return, not for RISC OS. The window can't be closed
+                   while it handles a key, so this is done a moment later */
+                if ((imsg->Code == RAWKEY_RETURN || imsg->Code == RAWKEY_KP_ENTER) &&
+                    (imsg->Qualifier & IEQUALIFIER_LALT))
+                {
+                    if (!(imsg->Qualifier & IEQUALIFIER_REPEAT))
+                    {
+                        DoMethod(app, MUIM_Application_PushMethod, obj, 1, MUIM_RPCEmu_Fullscreen);
+                    }
+                    break;
+                }
                 /* The scroll wheel also arrives here, only the picture is for RISC OS */
                 if (imsg->Code < RAWKEY_NM_WHEEL_UP || imsg->Code > RAWKEY_NM_WHEEL_RIGHT ||
-                    _isinobject(mx, my))
+                    _isinpicture(mx, my))
                 {
                     key_event_put(imsg->Code);
                 }
@@ -562,7 +919,8 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 		 {
 
 			 /* Hide the host pointer above the picture, where RISC OS draws its own */
-			 BOOL show = !_isinobject(mx, my);
+			 BOOL show = !_isinpicture(mx, my);
+			 int left, top, width, height;
 
 			 if (show != data->showpointer)
 			 {
@@ -571,7 +929,10 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 				 data->showpointer = show;
 			 }
 
-			 mouse_mouse_move(imsg->MouseX-_mleft(MyObj)/*win->BorderLeft*/, imsg->MouseY-_mtop(MyObj)/*win->BorderTop*/);
+			 if (display_get_area(picture_width, picture_height, &left, &top, &width, &height))
+			 {
+				 mouse_mouse_move(imsg->MouseX - left, imsg->MouseY - top);
+			 }
 			 //printf("x: %d y: %d\n",imsg->MouseX,imsg->MouseY);
 			 break;
 		 }
@@ -580,7 +941,7 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 			 {
 				 case SELECTDOWN:
 					 /* Clicks on the Reset button etc. are not for RISC OS */
-					 if (_isinobject(mx, my))
+					 if (_isinpicture(mx, my))
 						 mouse_mouse_press(1);
 					 break;
 				 case SELECTUP:
@@ -589,14 +950,14 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 				 /* As on a RISC OS mouse the middle button is Menu and the right
 				    button is Adjust, unless the option swapmouse is given */
 				 case MENUDOWN:
-					 if (_isinobject(mx, my))
+					 if (_isinpicture(mx, my))
 						 mouse_mouse_press(swap_mouse ? MOUSE_MENU : MOUSE_ADJUST);
 					 break;
 				 case MENUUP:
 					 mouse_mouse_release(swap_mouse ? MOUSE_MENU : MOUSE_ADJUST);
 					 break;
 				 case MIDDLEDOWN:
-					 if (_isinobject(mx, my))
+					 if (_isinpicture(mx, my))
 						 mouse_mouse_press(swap_mouse ? MOUSE_ADJUST : MOUSE_MENU);
 					 break;
 				 case MIDDLEUP:
@@ -625,6 +986,30 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 SAVEDS ULONG mResize(struct IClass *cl,Object *obj,struct MUIP_RPCEmu_Resize *msg)
 {
 	struct Window *w = NULL;
+
+	if (fullscreen_screen != NULL && msg->width == picture_width && msg->height == picture_height)
+	{
+		return(0); /* The screen already has this size */
+	}
+	picture_width = msg->width;
+	picture_height = msg->height;
+	if (fullscreen_screen != NULL)
+	{
+		display_switch(TRUE); /* To a screen of the new size */
+		return(0);
+	}
+	if (window_fixed_size)
+	{
+		/* Let MUI ask for the size again, it then resizes the window itself */
+		Object *parent = NULL;
+
+		get(obj, MUIA_Parent, &parent);
+		if (parent && DoMethod(parent, MUIM_Group_InitChange))
+		{
+			DoMethod(parent, MUIM_Group_ExitChange);
+		}
+		return(0);
+	}
 
 	get(window, MUIA_Window_Window, &w);
 	if (w)
@@ -674,6 +1059,7 @@ DISPATCHER(MyClass)
 		case MUIM_RPCEmu_Resize: return(mResize   (cl,obj,(APTR)msg));
 		case MUIM_RPCEmu_Reset : reset_requested = TRUE; return(0);
 		case MUIM_RPCEmu_Mips  : return(mMips     (cl,obj,(APTR)msg));
+		case MUIM_RPCEmu_Fullscreen: display_switch(fullscreen_screen == NULL); return(0);
 	}
 
 	return(DoSuperMethodA(cl,obj,msg));
@@ -791,6 +1177,7 @@ int main(int argc, char **argv)
 	volatile uint64_t iomdnext=(uint64_t)2000000;
 	volatile uint64_t globaltime=(uint64_t)0;
 	BOOL eventdone=FALSE;
+	BOOL start_fullscreen=FALSE;
 	APTR  button;
 
 	winw=640;
@@ -849,7 +1236,7 @@ int main(int argc, char **argv)
 			   //MUIA_InnerTop,    0,
 			   MUIA_InnerBottom, 0,
 				
-				Child, HGroup,
+				Child, toolbar = HGroup,
 					Child, button=SimpleButton("Reset"),
 					Child, mipscount = TextObject,
 						TextFrame,
@@ -939,6 +1326,7 @@ int main(int argc, char **argv)
     arm_init();
     /* Let the host rest when RISC OS has nothing to do */
     swap_mouse = has_option(argc, argv, "swapmouse");
+    start_fullscreen = has_option(argc, argv, "fullscreen");
     config.cpu_idle = !has_option(argc, argv, "noidle");
     printf("Idle sleep: %s\n", config.cpu_idle ? "on (start with \"noidle\" to switch it off)" : "off");
     if (has_option(argc, argv, "nojit")) {
@@ -1017,6 +1405,12 @@ int main(int argc, char **argv)
 		printf("Couldn't create emulation thread\n");
 	}
 
+	/* The window has to be open already, its place is needed for the way back */
+	if (start_fullscreen)
+	{
+		display_switch(TRUE);
+	}
+
 	//iomdnext=0;	
 	
 	//struct timespec start3, end3;
@@ -1069,7 +1463,8 @@ int main(int argc, char **argv)
     		
 		//CloseWindow(win);
 	printf("after free\n");
-	set(window,MUIA_Window_Open,FALSE);
+	display_close();
+	window_forget();
 	printf("after win close\n");
 	MUI_DisposeObject(app);     /* dispose all objects. */
 	printf("after dispose \n");

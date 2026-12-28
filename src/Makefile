@@ -12,7 +12,7 @@ slirp/slirp.o slirp/socket.o slirp/tcp_input.o slirp/tcp_output.o \
 slirp/tcp_subr.o slirp/tcp_timer.o slirp/udp.o
 
 all: $(OBJS)
-	$(CC) -o ../build/rpcemu.4 $(OBJS) $(LDFLAGS)
+	$(CC) -o ../build/RPCEmu $(OBJS) $(LDFLAGS)
 
 # Rebuild everything when a header changes
 $(OBJS): $(wildcard *.h)
