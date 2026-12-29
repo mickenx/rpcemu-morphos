@@ -24,7 +24,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "rpcemu.h"
-#define fatal printf
 #define rpclog printf
 extern uint32_t mem_phys_read32(uint32_t addr);
 
@@ -60,6 +59,7 @@ extern void cacheclearpage(uint32_t a);
 
 extern uint32_t mem_rammask;
 extern uint32_t mem_vrammask;
+extern int mem_vram_size;
 
 /**
  * Read a 32-bit word from a virtual address.

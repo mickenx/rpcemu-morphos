@@ -21,6 +21,20 @@ typedef struct {
 } ARMul_State;
 
 
+/** Counted since the start of the program */
+typedef struct {
+	uint32_t	calls;		/**< Requests by RISC OS */
+	uint32_t	directories;	/**< Host directories read */
+	uint32_t	lookups;	/**< Host objects that information was read about */
+	uint64_t	time;		/**< Microseconds, only counted for the option jitstats */
+	struct {
+		uint32_t	calls;
+		uint64_t	time;
+	} type[8];			/**< The same for each type of request (R9) */
+} HostFSStatistics;
+
+extern HostFSStatistics hostfs_statistics;
+
 extern void hostfs(ARMul_State *state);
 extern void hostfs_init(void);
 extern void hostfs_reset(void);

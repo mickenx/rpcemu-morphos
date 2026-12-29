@@ -166,37 +166,55 @@ cmos_update_checksum(void)
 	cmosram[0x3f] = (checksum + 1) & 0xff;
 }
 
+#define CMOS_FILE	"cmos.ram"
+#define CMOS_FILE_NEW	"cmos.ram.new"	/**< Only exists while saving */
+
+static unsigned char cmosram_saved[256];	/**< What is in the file */
+static int cmosram_saved_valid = 0;
+
+/**
+ * Load CMOS data from a file
+ *
+ * @return 1 if successful, 0 if there is no such file or it isn't complete
+ */
+static int
+cmos_load(const char *fn)
+{
+	unsigned char data[256];
+	size_t len;
+	FILE *cmosf = fopen(fn, "rb");
+
+	if (cmosf == NULL) {
+		return 0;
+	}
+	len = fread(data, 1, sizeof(data), cmosf);
+	fclose(cmosf);
+	if (len != sizeof(data)) {
+		printf("CMOS file '%s' is not complete\n", fn);
+		return 0;
+	}
+	memcpy(cmosram, data, sizeof(data));
+	return 1;
+}
+
 /**
  * Load CMOS data from cmos.ram file on file system
  */
 void
 cmos_init(void)
 {
-        char fn[512];
-        FILE *cmosf;
+	cmosram_saved_valid = 0;
 
-        /* Append "cmos.ram" to the given executable path */
-	//snprintf(fn, sizeof(fn), "%scmos.ram", rpcemu_get_datadir());
-	strcpy(fn,"cmos.ram");
-        cmosf = fopen(fn, "rb");
-
-        if (cmosf) {
-		printf("open cmos\n");
-                /* File open suceeded, load CMOS data */
-                if (fread(cmosram, 1, 256, cmosf) != 256) {
-                        printf("Unable to read from CMOS file '%s', %s", fn,
-                              strerror(errno));
-                }
-                fclose(cmosf);
-        } else {
-                /* Report failure and initialise the array */
-		printf("not open cmos\n");
-                fprintf(stderr, "Could not open CMOS file '%s': %s\n", fn, 
-                        strerror(errno));
-                memset(cmosram, 0, 256);
-        }
-
-
+	if (cmos_load(CMOS_FILE)) {
+		memcpy(cmosram_saved, cmosram, sizeof(cmosram));
+		cmosram_saved_valid = 1;
+	} else if (cmos_load(CMOS_FILE_NEW)) {
+		/* Interrupted while saving, after the old file was deleted */
+		printf("CMOS settings recovered from '%s'\n", CMOS_FILE_NEW);
+	} else {
+		printf("Could not load CMOS file '%s', using empty settings\n", CMOS_FILE);
+		memset(cmosram, 0, sizeof(cmosram));
+	}
 }
 
 /**
@@ -217,30 +235,48 @@ cmos_reset(void)
 }
 
 /**
- * Save CMOS data to file system.
+ * Save CMOS data to file system, if it has changed.
+ *
+ * It is written to a new file which then replaces the old one, so that the
+ * settings aren't lost if the disk is full or the machine crashes.
  */
 void
 savecmos(void)
 {
-#if 1
-        char fn[512];
-        FILE *cmosf;
+	FILE *cmosf;
+	int ok;
 
-	//snprintf(fn, sizeof(fn), "%scmos.ram", rpcemu_get_datadir());
-        cmosf = fopen("cmos.ram", "wb");
+	/* The first 16 bytes are the clock, not settings */
+	if (cmosram_saved_valid &&
+	    memcmp(cmosram + 16, cmosram_saved + 16, sizeof(cmosram) - 16) == 0)
+	{
+		return;
+	}
 
-        if (cmosf) {
-                if(fwrite(cmosram, 256, 1, cmosf) != 1) {
-                        fatal("Unable to write CMOS file '%s': %s", fn,
-                              strerror(errno));
-                        // TODO does it have to be fatal?
-                }
-                fclose(cmosf);
-        } else {
-                fprintf(stderr, "Could not open CMOS file '%s' for writing: %s\n", fn,
-                        strerror(errno));
-        }
-#endif
+	cmosf = fopen(CMOS_FILE_NEW, "wb");
+	if (cmosf == NULL) {
+		printf("Could not open CMOS file '%s' for writing: %s\n",
+		       CMOS_FILE_NEW, strerror(errno));
+		return;
+	}
+	ok = (fwrite(cmosram, sizeof(cmosram), 1, cmosf) == 1);
+	if (fclose(cmosf) != 0) {
+		ok = 0;
+	}
+	if (!ok) {
+		printf("Could not write CMOS file '%s': %s\n", CMOS_FILE_NEW, strerror(errno));
+		remove(CMOS_FILE_NEW);
+		return;
+	}
+
+	remove(CMOS_FILE);
+	if (rename(CMOS_FILE_NEW, CMOS_FILE) != 0) {
+		printf("Could not rename CMOS file '%s' to '%s': %s\n",
+		       CMOS_FILE_NEW, CMOS_FILE, strerror(errno));
+		return;
+	}
+	memcpy(cmosram_saved, cmosram, sizeof(cmosram));
+	cmosram_saved_valid = 1;
 }
 
 /**

@@ -28,6 +28,7 @@
 #include "arm.h"
 #include "cp15.h"
 #include "mem.h"
+#include "jit-ppc.h"
 
 int dcache = 0; /* Data cache on StrongARM, unified cache pre-StrongARM */
 
@@ -74,6 +75,8 @@ static int icache = 0;
 #define CP15_FAULT_DOMAIN_PAGE		0xb
 #define CP15_FAULT_PERMISSION_SECTION	0xd
 #define CP15_FAULT_PERMISSION_PAGE	0xf
+
+static void pc_pages_flush(void);
 
 static void
 cp15_tlb_flush(void)
@@ -136,6 +139,8 @@ cp15_tlb_invalidate_physical(uint32_t addr)
 void
 cp15_reset(CPUModel cpu_model)
 {
+	pc_pages_flush();
+
 	cp15.cpu_model = cpu_model;
 	switch (cpu_model) {
 	case CPUModel_ARM610:
@@ -176,11 +181,31 @@ cp15_init(void)
 static uint32_t *tlbram;
 static uint32_t tlbrammask;
 
+/* Pages that code was executed from, so that a jump to another page doesn't need
+   a new address translation. Is emptied together with the TLB. */
+#define PC_PAGES 256
+static struct {
+	uint32_t	page;	/**< Virtual address >> 12, or 0xffffffff if unused */
+	const uint32_t	*ptr;	/**< As returned by getpccache() */
+} pc_pages[PC_PAGES];
+
+static void
+pc_pages_flush(void)
+{
+	int c;
+
+	pccache = 0xffffffff;
+	jit_jumps_flush();
+	for (c = 0; c < PC_PAGES; c++) {
+		pc_pages[c].page = 0xffffffff;
+	}
+}
+
 static void
 cp15_tlb_flush_all(void)
 {
 	clearmemcache();
-	pccache = 0xffffffff;
+	pc_pages_flush();
 	cp15_tlb_flush();
 	cp15_vaddr_reset();
 	flushes++;
@@ -214,6 +239,11 @@ cp15_write(uint32_t addr, uint32_t val, uint32_t opcode)
 		if (((cp15.ctrl ^ val) & (CP15_CTRL_MMU | CP15_CTRL_ROM | CP15_CTRL_SYSTEM)) != 0) {
 			cp15_tlb_flush_all();
 			resetcodeblocks();
+		}
+
+		if ((cp15.ctrl ^ val) & CP15_CTRL_MMU) {
+			/* Without the MMU, writes aren't checked for modified code */
+			jit_flush();
 		}
 
 		cp15.ctrl = val;
@@ -314,10 +344,15 @@ cp15_write(uint32_t addr, uint32_t val, uint32_t opcode)
 		break;
 
 	case 7: /* Flush Cache */
-		if ((CRm & 1) && (OPC2 == 0)) {
+		if (!(CRm & 1)) {
+			/* Only the data cache or the write buffer, which aren't
+			   emulated. RISC OS does this 8 million times at startup */
+			return;
+		}
+		if (OPC2 == 0) {
 			resetcodeblocks();
 		}
-		pccache = 0xffffffff;
+		pc_pages_flush();
 		return;
 
 	case 8: /* TLB Operations (ARMv4) */
@@ -543,8 +578,8 @@ do_fault:
 }*/
 
 
-const uint32_t *
-getpccache(uint32_t addr)
+static const uint32_t *
+getpccache_translate(uint32_t addr)
 {
 	uint32_t phys_addr;
 
@@ -563,8 +598,11 @@ getpccache(uint32_t addr)
 		phys_addr = addr;
 	}
 
-	/* Invalidate write pointer for this page - so we can handle code modification */
-	vwaddrl[addr >> 12] = 0xffffffff;
+	/* Invalidate write pointer for this page - so we can handle code modification.
+	   The interpreter always reads the current contents, so it doesn't need this. */
+	if (arm_is_dynarec()) {
+		vwaddrl[addr >> 12] = 0xffffffff;
+	}
 
 	switch (phys_addr & 0x1f000000) {
 	case 0x00000000: /* ROM */
@@ -594,4 +632,29 @@ getpccache(uint32_t addr)
 		}
 	}
 	fatal("Bad PC %08x %08x\n", addr, phys_addr);
+}
+
+/**
+ * Find the memory that contains the code at a virtual address.
+ *
+ * @param addr Virtual address
+ * @return Pointer to be indexed with (virtual address >> 2), valid for this page,
+ *         or NULL if there was a Prefetch Abort
+ */
+const uint32_t *
+getpccache(uint32_t addr)
+{
+	const uint32_t page = addr >> 12;
+	const uint32_t slot = page & (PC_PAGES - 1);
+	const uint32_t *ptr;
+
+	if (pc_pages[slot].page == page) {
+		return pc_pages[slot].ptr;
+	}
+	ptr = getpccache_translate(addr);
+	if (ptr != NULL && !arm_is_dynarec()) {
+		pc_pages[slot].page = page;
+		pc_pages[slot].ptr = ptr;
+	}
+	return ptr;
 }

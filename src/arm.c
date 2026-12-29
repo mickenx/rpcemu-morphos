@@ -53,13 +53,15 @@
 #include "iomd.h"
 #include "keyboard.h"
 #include "fdc.h"
+#include "disc.h"
 #include "ide.h"
+#include "jit-ppc.h"
 
 ARMState arm;
 
 int blockend;
-static int fdci=0;
 static int cycles;
+static int jit_debt;	/**< Instructions executed too many by the recompiler */
 int prefabort;
 uint32_t inscount;
 uint32_t armirq = 0;
@@ -86,6 +88,8 @@ static int unpredictable_count = 1000; ///< Limit logging of unpredictable instr
 
 uint32_t pccache;
 static const uint32_t *pccache2;
+
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 /**
  * Return true if this ARM core is the dynarec version
@@ -303,6 +307,8 @@ resetarm(CPUModel cpu_model)
 	}
 
 	cycles = 0;
+	jit_debt = 0;
+	jit_flush();
 }
 
 void dumpregs(void)
@@ -320,7 +326,6 @@ void dumpregs(void)
                    arm.reg[3], arm.reg[7], arm.reg[11], arm.reg[15],
                    mmu ? "MMU enabled" : "MMU disabled");
         rpclog("%s",s);
-        printf("%s",s);
 
         memmode=1;
 }
@@ -565,34 +570,223 @@ arm_unpredictable(uint32_t opcode)
 	}
 }
 
+/**
+ * Execute a SWI, a MSR, or a data processing instruction with S flag that writes
+ * to R15, for the recompiler. Only used in 32-bit modes without pending interrupts.
+ *
+ * @param opcode Opcode of instruction being emulated, its condition is true
+ * @return 0 if nothing was done, because the interpreter is needed
+ */
+int
+arm_jit_system(uint32_t opcode)
+{
+	const uint32_t op = (opcode >> 20) & 0xff;
+	uint32_t rhs, value;
+
+	if (op >= 0xf0) {
+		/* SWI */
+		if (!arm_swi_is_ordinary(opcode)) {
+			return 0;
+		}
+		inscount++; /* Like opSWI() */
+		exception(SUPERVISOR, 0xc, 4);
+		return 1;
+	}
+
+	rhs = (opcode & 0x2000000) ? arm_imm(opcode) : shift2(opcode);
+
+	if (RD == 15 && (op & 1)) {
+		/* Return from an exception. 26-bit modes are left to the interpreter */
+		if (ARM_MODE_PRIV(arm.mode) && !ARM_MODE_32(arm.spsr[arm.mode & 0xf])) {
+			return 0;
+		}
+		switch ((op >> 1) & 0xf) {
+		case 2:  value = GETADDR(RN) - rhs; break;
+		case 4:  value = GETADDR(RN) + rhs; break;
+		case 13: value = rhs; break;
+		default: return 0;
+		}
+		arm_write_r15(opcode, value);
+		return 1;
+	}
+
+	/* MSR. The shift bits aren't used */
+	if (!(opcode & 0x2000000)) {
+		rhs = arm.reg[RM];
+	}
+	if (op & 4) {
+		arm_write_spsr(opcode, rhs);
+		return 1;
+	}
+	if ((opcode & 0x10000) && ARM_MODE_PRIV(arm.mode) && !ARM_MODE_32(rhs)) {
+		return 0;
+	}
+	arm_write_cpsr(opcode, rhs);
+	return 1;
+}
+
 void
 execarm(int cycs)
 {
-	int linecyc;
+	/* Where to continue for each value of bits 20-27 of an instruction, see arm_fast.h */
+	static const void *const fast_ops[256] = {
+		/* 00 */ &&fast_and_reg, &&fast_ands_reg, &&fast_eor_reg, &&fast_eors_reg,
+		/* 04 */ &&fast_sub_reg, &&fast_subs_reg, &&fast_rsb_reg, &&fast_rsbs_reg,
+		/* 08 */ &&fast_add_reg, &&fast_adds_reg, &&fast_adc_reg, &&do_switch,
+		/* 0c */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* 10 */ &&do_switch, &&fast_tst_reg, &&do_switch, &&fast_teq_reg,
+		/* 14 */ &&do_switch, &&fast_cmp_reg, &&do_switch, &&fast_cmn_reg,
+		/* 18 */ &&fast_orr_reg, &&fast_orrs_reg, &&fast_mov_reg, &&fast_movs_reg,
+		/* 1c */ &&fast_bic_reg, &&fast_bics_reg, &&fast_mvn_reg, &&do_switch,
+		/* 20 */ &&fast_and_imm, &&fast_ands_imm, &&fast_eor_imm, &&fast_eors_imm,
+		/* 24 */ &&fast_sub_imm, &&fast_subs_imm, &&fast_rsb_imm, &&fast_rsbs_imm,
+		/* 28 */ &&fast_add_imm, &&fast_adds_imm, &&fast_adc_imm, &&do_switch,
+		/* 2c */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* 30 */ &&do_switch, &&fast_tst_imm, &&do_switch, &&fast_teq_imm,
+		/* 34 */ &&do_switch, &&fast_cmp_imm, &&do_switch, &&fast_cmn_imm,
+		/* 38 */ &&fast_orr_imm, &&fast_orrs_imm, &&fast_mov_imm, &&fast_movs_imm,
+		/* 3c */ &&fast_bic_imm, &&fast_bics_imm, &&fast_mvn_imm, &&do_switch,
+		/* 40 */ &&fast_str_imm_post_down, &&fast_ldr_imm_post_down, &&do_switch, &&do_switch,
+		/* 44 */ &&fast_strb_imm_post_down, &&fast_ldrb_imm_post_down, &&do_switch, &&do_switch,
+		/* 48 */ &&fast_str_imm_post_up, &&fast_ldr_imm_post_up, &&do_switch, &&do_switch,
+		/* 4c */ &&fast_strb_imm_post_up, &&fast_ldrb_imm_post_up, &&do_switch, &&do_switch,
+		/* 50 */ &&fast_str_imm_down, &&fast_ldr_imm_down, &&fast_str_imm_pre_down, &&fast_ldr_imm_pre_down,
+		/* 54 */ &&fast_strb_imm_down, &&fast_ldrb_imm_down, &&fast_strb_imm_pre_down, &&fast_ldrb_imm_pre_down,
+		/* 58 */ &&fast_str_imm_up, &&fast_ldr_imm_up, &&fast_str_imm_pre_up, &&fast_ldr_imm_pre_up,
+		/* 5c */ &&fast_strb_imm_up, &&fast_ldrb_imm_up, &&fast_strb_imm_pre_up, &&fast_ldrb_imm_pre_up,
+		/* 60 */ &&fast_str_reg_post_down, &&fast_ldr_reg_post_down, &&do_switch, &&do_switch,
+		/* 64 */ &&fast_strb_reg_post_down, &&fast_ldrb_reg_post_down, &&do_switch, &&do_switch,
+		/* 68 */ &&fast_str_reg_post_up, &&fast_ldr_reg_post_up, &&do_switch, &&do_switch,
+		/* 6c */ &&fast_strb_reg_post_up, &&fast_ldrb_reg_post_up, &&do_switch, &&do_switch,
+		/* 70 */ &&fast_str_reg_down, &&fast_ldr_reg_down, &&fast_str_reg_pre_down, &&fast_ldr_reg_pre_down,
+		/* 74 */ &&fast_strb_reg_down, &&fast_ldrb_reg_down, &&fast_strb_reg_pre_down, &&fast_ldrb_reg_pre_down,
+		/* 78 */ &&fast_str_reg_up, &&fast_ldr_reg_up, &&fast_str_reg_pre_up, &&fast_ldr_reg_pre_up,
+		/* 7c */ &&fast_strb_reg_up, &&fast_ldrb_reg_up, &&fast_strb_reg_pre_up, &&fast_ldrb_reg_pre_up,
+		/* 80 */ &&fast_stmda, &&fast_ldmda, &&fast_stmda, &&fast_ldmda,
+		/* 84 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* 88 */ &&fast_stmia, &&fast_ldmia, &&fast_stmia, &&fast_ldmia,
+		/* 8c */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* 90 */ &&fast_stmdb, &&fast_ldmdb, &&fast_stmdb, &&fast_ldmdb,
+		/* 94 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* 98 */ &&fast_stmib, &&fast_ldmib, &&fast_stmib, &&fast_ldmib,
+		/* 9c */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* a0 */ &&fast_b, &&fast_b, &&fast_b, &&fast_b,
+		/* a4 */ &&fast_b, &&fast_b, &&fast_b, &&fast_b,
+		/* a8 */ &&fast_b, &&fast_b, &&fast_b, &&fast_b,
+		/* ac */ &&fast_b, &&fast_b, &&fast_b, &&fast_b,
+		/* b0 */ &&fast_bl, &&fast_bl, &&fast_bl, &&fast_bl,
+		/* b4 */ &&fast_bl, &&fast_bl, &&fast_bl, &&fast_bl,
+		/* b8 */ &&fast_bl, &&fast_bl, &&fast_bl, &&fast_bl,
+		/* bc */ &&fast_bl, &&fast_bl, &&fast_bl, &&fast_bl,
+		/* c0 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* c4 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* c8 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* cc */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* d0 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* d4 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* d8 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* dc */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* e0 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* e4 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* e8 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* ec */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* f0 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* f4 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* f8 */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+		/* fc */ &&do_switch, &&do_switch, &&do_switch, &&do_switch,
+	};
+	int window;		/* Instructions until the callbacks are checked */
+	int left;		/* Instructions left of these */
+	int jit_rest;		/* Value for left after interpreting one instruction */
+	int jit_one;		/* The next instruction must be interpreted */
+	int jit_wait;		/* Don't use translated code until the end of the window */
+	const uint32_t *ip;	/* Current instruction */
+	uint32_t r15;		/* Copy of arm.reg[15], see arm_fast.h */
 	uint32_t opcode;
 	uint32_t lhs, rhs, dest;
 	uint32_t templ, addr, data, offset, writeback;
 
 	cycles += cycs;
 	while (cycles > 0) {
-		// cyccount+=200;
-		// linecyc=200;
-		// while (linecyc>0)
-		for (linecyc = 0; linecyc < 200; linecyc++) {
-			if ((PC >> 12) != pccache) {
+		window = 200;
+		if (jit_enabled && !jit_exact && !kcallback && !mcallback &&
+		    !fdccallback && !idecallback && !motoron)
+		{
+			/* Nothing to wait for */
+			window = cycles;
+		}
+		left = window - jit_debt;
+		jit_debt = 0;
+		jit_rest = 0;
+		jit_one = 0;
+		jit_wait = 0;
+		if (UNLIKELY(left <= 0)) {
+			goto window_end;
+		}
+fetch:
+		{
+			r15 = arm.reg[15];
+			if (UNLIKELY((PC >> 12) != pccache)) {
 				pccache = PC >> 12;
 				pccache2 = getpccache(PC);
 				if (pccache2 == NULL) {
-					opcode = pccache = 0xffffffff;
-				} else {
-					opcode = pccache2[PC >> 2];
+					/* Prefetch Abort, nothing to execute */
+					pccache = 0xffffffff;
+					goto check_irq;
 				}
-			} else {
-				opcode = pccache2[PC >> 2];
 			}
+			ip = &pccache2[PC >> 2];
 
-			if (flaglookup[opcode >> 28][(*pcpsr) >> 28] && !(armirq & 0x80)) //prefabort)
+			if (jit_enabled) {
+				if (jit_one) {
+					goto interpret_one;
+				}
+				/* An interrupt is taken after the next instruction */
+				if (ARM_MODE_32(arm.mode) && mmu && (r15 & 3) == 0 && !jit_wait &&
+				    !(armirq & 0xc0) &&
+				    !((armirq & 2) && !(arm.reg[16] & 0x40)) &&
+				    !((armirq & 1) && !(arm.reg[16] & 0x80)))
+				{
+					const uint32_t *code = jit_find(r15 - 8, ip);
+
+					if (code == JIT_CODE_NONE) {
+interpret_one:
+						/* Come back here after this instruction */
+						if (UNLIKELY(jit_stats)) {
+							jit_stats_interpreted(*ip);
+						}
+						jit_one = 0;
+						jit_rest = left - 1;
+						left = 1;
+					} else if (code != NULL) {
+						const int reason = jit_run(code, &left);
+
+						if (left <= 0) {
+							goto block_end;
+						}
+						if (reason == JIT_EXIT_INTERPRET) {
+							jit_one = 1;
+						} else if (reason == JIT_EXIT_WINDOW) {
+							jit_wait = 1;
+						} else if (reason == JIT_EXIT_CHANGED) {
+							jit_changed(r15 = arm.reg[15] - 8,
+							            getpccache(r15) + (r15 >> 2));
+							/* jit_find() will translate it again */
+						}
+						goto fetch;
+					}
+				}
+			}
+			opcode = *ip;
+
+			if ((opcode >> 28) == 14 || flaglookup[opcode >> 28][(*pcpsr) >> 28])
 			{
+				if (ARM_MODE_32(arm.mode) && (r15 & 3) == 0) {
+					goto *fast_ops[(opcode >> 20) & 0xff];
+				}
+
+				/* Everything that isn't handled by arm_fast.h */
+do_switch:
 				if (arm.arch_v4) {
 					if ((opcode & 0xe0000f0) == 0xb0) {
 						// LDRH/STRH
@@ -1901,8 +2095,9 @@ execarm(int cycs)
 
 	// This label is used to skip the switch above
 skip:
+check_irq:
 
-			if (/*databort|*/armirq)//|prefabort)
+			if (UNLIKELY(armirq))//|prefabort)
 			{
 				if (!ARM_MODE_32(arm.mode)) {
 					arm.reg[16] &= ~0xc0;
@@ -1943,9 +2138,27 @@ skip:
 
 			// if ((arm.reg[cpsr]&arm.mmask)!=arm.mode) updatemode(arm.reg[cpsr]&arm.mmask);
 
-			// linecyc--;
+			if (--left != 0) {
+				goto fetch;
+			}
 		}
-		inscount += 200;
+		goto block_end;
+
+#include "arm_fast.h"
+
+block_end:
+		if (jit_rest > 0) {
+			left = jit_rest;
+			jit_rest = 0;
+			goto fetch;
+		}
+window_end:
+		jit_debt = -left;
+		inscount += window;
+		jit_clock += window;
+		if (UNLIKELY(jit_stats)) {
+			jit_stats_print();
+		}
 
 		if (kcallback) {
 			kcallback--;
@@ -1962,7 +2175,7 @@ skip:
 			}
 		}
 		if (fdccallback) {
-			fdccallback -= 10;
+			fdccallback -= 100;
 			if (fdccallback <= 0) {
 				fdccallback = 0;
 				fdc_callback();
@@ -1977,14 +2190,10 @@ skip:
 			}
 		}
 		if (motoron) {
-			fdci--;
-			if (fdci <= 0) {
-				fdci = 20000;
-				iomd.irqa.status |= IOMD_IRQA_FLOPPY_INDEX;
-				updateirqs();
-			}
+			/* One byte of the floppy disc */
+			disc_poll();
 		}
 		// cyc=(oldcyc-cycles);
-		cycles -= 200;
+		cycles -= window;
 	}
 }

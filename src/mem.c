@@ -24,6 +24,7 @@
 #include "rpcemu.h"
 #include "vidc20.h"
 #include "mem.h"
+#include "jit-ppc.h"
 #include "iomd.h"
 #include "ide.h"
 #include "arm.h"
@@ -40,13 +41,13 @@ Config config = {
         NULL,                   /* macaddress */
         NULL,                   /* bridgename */
         0,                      /* refresh */
-        0,                      /* soundenabled */
+        1,                      /* soundenabled */
         0,                      /* cdromenabled */
         0,                      /* cdromtype  -- Only used on Windows build */
         "",                     /* isoname */
         0,                      /* mousehackon */
         0,                      /* mousetwobutton */
-        NetworkType_Off,        /* network_type */
+        NetworkType_NAT,        /* network_type */
         0,                      /* cpu_idle */
         1,                      /* show_fullscreen_message */
         NULL,                   /* network_capture */
@@ -66,6 +67,7 @@ int mmu = 0;     /**< Bool of whether the MMU is enabled */
 int memmode = 0; /**< Bool of whether ARM is in a privileged mode */
 
 uint32_t mem_rammask; /**< Mask used for SIMM Bank 0/1 to handle the repeating address space */
+int mem_vram_size = 8; /**< Amount of VRAM in megabytes, 8 or 16 */
 uint32_t mem_vrammask; /**< Mask used for VRAM to handle the repeating address space */
 
 static uint8_t *ramb00 = NULL; /**< Byte pointer to SIMM 0 Bank 0 of physical RAM */
@@ -96,7 +98,7 @@ static int vraddrlpos, vwaddrlpos;
 void mem_init(void)
 {
 	rom  = malloc(ROMSIZE);
-	vram = malloc(8 * 1024 * 1024); /*8 meg VRAM!*/
+	vram = malloc(mem_vram_size * 1024 * 1024);
 	romb  = (uint8_t *) rom;
 	vramb = (uint8_t *) vram;
 machine.cpu_model=CPUModel_ARM610;
@@ -184,6 +186,7 @@ vwadd(uint32_t a, const void *v, uint32_t f, uint32_t p)
 	/* Invalidate all code blocks on this page, so that any blocks on this
 	   page are forced to be recompiled */
 	cacheclearpage(a >> 12);
+	jit_page_written((uintptr_t) v + (a & ~0xfffu));
 	if (vwaddrls[vwaddrlpos] != 0xffffffff) {
 		vwaddrl[vwaddrls[vwaddrlpos]] = 0xffffffff;
 	}

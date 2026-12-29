@@ -42,6 +42,7 @@ extern int soundinited, soundlatch, soundcount;
 extern void plt_sound_init(uint32_t bufferlen);
 extern void plt_sound_restart(void);
 extern void plt_sound_pause(void);
+extern int plt_sound_idle(void);
 extern int32_t plt_sound_buffer_free(void);
 extern void plt_sound_buffer_play(uint32_t samplerate, const char *buffer, uint32_t length);
 

@@ -26,5 +26,7 @@
 
 extern void initpodulerom(void);
 extern void podulerom_reset(void);
+extern void podulerom_mouse_wheel_change(int steps);
+extern void podulerom_mouse_wheel_poll(void);
 
 #endif

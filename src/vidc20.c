@@ -110,11 +110,14 @@ static struct cached_state {
 
 /* Two dirty buffers, so one can be written to by the main thread
    while the display thread is reading the other */
-static uint8_t dirtybuffer1[512 * 4];
-static uint8_t dirtybuffer2[512 * 4];
+static uint8_t dirtybuffer1[512 * 8];
+static uint8_t dirtybuffer2[512 * 8];
 
 /* Dirty buffer currently in use by main thread */
 uint8_t *dirtybuffer = dirtybuffer1;
+
+/* Set when the picture in the window has been lost and must be redrawn */
+static volatile int redraw_all = 0;
 //extern "C" void *malloc(::size_t size);
 //extern "C" void *realloc(void *ptr, size_t size);
 #include <cybergraphx/cybergraphics.h>
@@ -142,16 +145,37 @@ video_image_scanline(int row)
 static void
 video_update(int yl, int yh)
 {
-	winw=_mwidth(MyObj);
-	int lines = yh-yl;
-	int srcstart = yl*winw*4;
-	struct timespec start3, end3;
-	clock_gettime(CLOCK_REALTIME, &start3);
-	
-	WritePixelArray(rofb+srcstart, 0, 0, winw*4,_rp(MyObj)/* win->RPort*/, /*win->BorderLeft*/_mleft(MyObj), /*win->BorderTop*/_mtop(MyObj)+yl, winw, lines, RECTFMT_ARGB);
+	/* The rows of the bitmap are current_sizex pixels long, whatever the size
+	   of the MUI object or the screen. Only draw the part that fits. */
+	const int stride = current_sizex * 4;
+	int width = current_sizex;
+	int lines;
+	int left, top, max_width, max_height;
 
-	clock_gettime(CLOCK_REALTIME, &end3);
-	
+	/* The window is closed for a moment when swapping to or from fullscreen */
+	if (!display_get_area(current_sizex, current_sizey, &left, &top, &max_width, &max_height)) {
+		return;
+	}
+
+	if (yl < 0) {
+		yl = 0;
+	}
+	if (yh > current_sizey) {
+		yh = current_sizey;
+	}
+	if (yh > max_height) {
+		yh = max_height;
+	}
+	if (width > max_width) {
+		width = max_width;
+	}
+	lines = yh - yl;
+	if (lines <= 0 || width <= 0) {
+		return;
+	}
+
+	WritePixelArray((uint8_t *) rofb + yl * stride, 0, 0, stride, _rp(MyObj),
+	                left, top + yl, width, lines, RECTFMT_ARGB);
 }
 
 void
@@ -223,7 +247,10 @@ resizedisplay(int x, int y)
 	if (y < MIN_Y_SIZE) {
 		y = MIN_Y_SIZE;
 	}
-	printf("resize: x %d y %d\n",x,y);
+	/* Modes below the minimum size get here on every frame */
+	if (x != current_sizex || y != current_sizey) {
+		printf("Screen mode: %dx%d\n", x, y);
+	}
 	current_sizex = x; //1024;
 	current_sizey = y ;//768;
 	thr.bitmap = realloc(thr.bitmap,(size_t)(x*y* 4));
@@ -232,9 +259,7 @@ resizedisplay(int x, int y)
 	winw=x;
 	winh=y;
 	//ChangeWindowBox(win, win->LeftEdge, win->TopEdge, win->BorderLeft+win->BorderRight+winw, win->BorderTop+win->BorderBottom+winh);
-	set(window,MUIA_Window_Height,_mtop(MyObj)*2+winh);
-	set(window,MUIA_Window_Width,(_mleft(MyObj))*2+winw);	
-	printf("resize : %d %d\n",_mleft(MyObj),win->LeftEdge);
+	vidc_request_resize(x, y);
 	resetbuffer();
 }
 
@@ -364,6 +389,20 @@ drawscr(int needredraw)
 		/* Store the value of this screen's pixel doubling, used in keyboard.c for mousehack */
 		doublesize = thr.doublesize;
 
+		/* Cases where dirtybuffer[] doesn't tell everything that has to be drawn */
+		if (redraw_all) {
+			redraw_all = 0;
+			resetbuffer();
+		}
+		if (thr.iomd_vidinit & 0x10000000) {
+			/* Video in DRAM, writes to it are not (all) tracked */
+			resetbuffer();
+		}
+		if ((thr.iomd_vidstart & 0xfff) != 0 && thr.iomd_vidinit != thr.iomd_vidstart) {
+			/* Hardware scrolled, and the display wraps to the middle of a page */
+			resetbuffer();
+		}
+
 		/* Handle full screen border plotting */
 		/* If not Video cursor DMA enabled or vertical start > vertical end */
 #if 1
@@ -441,7 +480,7 @@ drawscr(int needredraw)
 		cp15_tlb_invalidate_physical(invalidate);
 
 	//	printf("1\n");
-		//thr.threadpending = 1;
+		thr.threadpending = 1;
 	}
 
 	if (thr.needvsync) {
@@ -472,7 +511,9 @@ drawscr(int needredraw)
 void
 vidcthread(void)
 {
-	const uint32_t vidstart = thr.iomd_vidstart & 0x7ffff0;
+	/* The part of the addresses inside the video memory */
+	const uint32_t mask = (thr.iomd_vidinit & 0x10000000) ? 0x7fffff : mem_vrammask;
+	const uint32_t vidstart = thr.iomd_vidstart & mask & ~0xfu;
 	uint32_t vidend;
 	uint32_t *vidp = NULL;
 	int drawit = 0;
@@ -485,11 +526,10 @@ vidcthread(void)
 
 	/* Deal with the possibility of a spurious thread wakeup */
 	if (thr.threadpending == 0) {
-	//	return;
-		//printf("threadpending == 0\n");
+		return;
 	}
         //printf("hello vidc\n");
-	//thr.threadpending = 0;
+	thr.threadpending = 0;
 
 	if (thr.iomd_vidinit & 0x10000000) {
 		/* Using DRAM for video */
@@ -499,13 +539,13 @@ vidcthread(void)
 	} else {
 		/* Using VRAM for video */
 		ramp = (const uint8_t *) vram;
-		vidend = (thr.iomd_vidend + 2048) & 0xfffff0;
-		if (vidend > 0x800000) {
-			vidend &= 0x7ffff0;
+		vidend = ((thr.iomd_vidend & mask) + 2048) & ~0xfu;
+		if (vidend > mask + 1) {
+			vidend &= mask;
 		}
 	}
 
-	addr = thr.iomd_vidinit & 0x7fffff;
+	addr = thr.iomd_vidinit & mask;
 
 	drawit = thr.dirtybuffer[addr >> 12];
 	if (drawit) {
@@ -916,7 +956,11 @@ vidcthread(void)
 
 	oldcursorheight = thr.cursorheight;
 	oldcursory = thr.cursory;
-	
+
+	/* All changes are in the bitmap now. The machine thread marks new ones in
+	   the other buffer, and gets this one back clean at the next redraw. */
+	memset(thr.dirtybuffer, 0, sizeof(dirtybuffer1));
+
 	thr.needvsync = 1;
 	
 	if (yl == -1 && yh == -1) {
@@ -1028,7 +1072,6 @@ writevidc20(uint32_t val)
 
 		case 0x94: /* Vertical Display End Register */
 			vidc.vder = val & 0x1fff;
-			printf("vder: %d\n",vidc.vder);
 			vidc.palchange = 1;
 			break;
 
@@ -1086,7 +1129,7 @@ writevidc20(uint32_t val)
 			} else {
 				freq = (705600.0f / (float) val) / 4.0f;
 			}
-			//sound_samplefreq_change((int) freq);
+			sound_samplefreq_change((int) freq);
 		}
 		break;
 
@@ -1129,8 +1172,30 @@ writevidc20(uint32_t val)
 	
 }
 
+/**
+ * Is the sound system in 16-bit mode (serial sound), and not in the 8-bit
+ * VIDC10 compatible one?
+ */
+int
+vidc_sound_16bit(void)
+{
+	return (vidc.b1 & 2) != 0;
+}
+
+/**
+ * Ask for the whole picture to be drawn again at the next redraw, because what
+ * is in the window has been lost.
+ *
+ * thread: any
+ */
+void
+vidc_request_redraw(void)
+{
+	redraw_all = 1;
+}
+
 void
 resetbuffer(void)
 {
-	memset(dirtybuffer, 0xff, 512 * 4);
+	memset(dirtybuffer, 0xff, sizeof(dirtybuffer1));
 }

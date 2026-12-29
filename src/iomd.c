@@ -225,44 +225,100 @@ void updateirqs(void)
         }
 }
 
+/* Timer interrupts that were due while the previous one was still waiting */
+static uint32_t t0_missed = 0;
+static uint32_t t1_missed = 0;
+
+static uint32_t old_timer_ticks = 0; /**< When the timers were last updated, in 2 MHz ticks */
+
+/**
+ * Let one of the IOMD timers count down, and raise its interrupt when it
+ * has reached zero.
+ *
+ * The host can be late, so that a timer has expired several times. RISC OS
+ * counts the interrupts to keep the time, so none of them may be lost: the
+ * ones that can't be raised yet are counted and raised later.
+ *
+ * @param timer  Timer to update
+ * @param irq    Interrupt bit of that timer in IRQA
+ * @param missed Number of interrupts still to be raised for that timer
+ * @param ticks  Number of 2 MHz ticks since the last time
+ */
+static void
+timer_count(iomd_timer *timer, uint8_t irq, uint32_t *missed, int32_t ticks)
+{
+	uint32_t expired;
+
+	timer->counter -= ticks;
+	if (timer->counter >= 0 || timer->in_latch == 0) {
+		return;
+	}
+
+	expired = ((uint32_t) -timer->counter + timer->in_latch - 1) / timer->in_latch;
+	timer->counter += (int32_t) (expired * timer->in_latch);
+
+	if (!(iomd.irqa.status & irq)) {
+		iomd.irqa.status |= irq;
+		expired--;
+	}
+	if (iomd.irqa.mask & irq) {
+		*missed += expired;
+		if (*missed > 100) {
+			*missed = 100; /* 1 second for the RISC OS ticker */
+		}
+	} else {
+		*missed = 0; /* Nobody is counting them */
+	}
+	updateirqs();
+}
+
+/**
+ * Bring both IOMD timers up to date with the time of the host.
+ */
+static void
+updatetimers(void)
+{
+	const uint32_t new_timer_ticks = (uint32_t) (rpcemu_nsec_timer_ticks() / 500);
+	const int32_t ticks = (int32_t) (new_timer_ticks - old_timer_ticks);
+
+	if (ticks <= 0) {
+		return;
+	}
+	old_timer_ticks = new_timer_ticks;
+
+	timer_count(&iomd.t0, IOMD_IRQA_TIMER_0, &t0_missed, ticks);
+	timer_count(&iomd.t1, IOMD_IRQA_TIMER_1, &t1_missed, ticks);
+}
+
 /**
  * Handle the regularly ticking interrupts, the two
  * IOMD timers, the sound interrupt and podule
  * interrupts
  *
- * Called (theoretically) 500 times a second IMPROVE.
+ * Called (theoretically) 500 times a second. When the host was late it is
+ * called more often until that is made up for, the timers don't depend on it.
  */
 void gentimerirq(void)
 {
-/*
-	         iomd.irqa.status |= IOMD_IRQA_TIMER_0;
-                updateirqs();
-        
+	updatetimers();
 
-        
-        
-         
-                iomd.irqa.status |= IOMD_IRQA_TIMER_1;
-                updateirqs();
-        return;*/
-        iomd.t0.counter -= 4000; /* 4000 * 500Hz = 2MHz (the IO clock speed) */
-        while (iomd.t0.counter < 0 && iomd.t0.in_latch)
-        {
-                iomd.t0.counter += iomd.t0.in_latch;
-                iomd.irqa.status |= IOMD_IRQA_TIMER_0;
-                updateirqs();
-        }
+	/* Raise the interrupts that had to wait for the previous one */
+	if (t0_missed && !(iomd.irqa.status & IOMD_IRQA_TIMER_0)) {
+		t0_missed--;
+		iomd.irqa.status |= IOMD_IRQA_TIMER_0;
+		updateirqs();
+	}
+	if (t1_missed && !(iomd.irqa.status & IOMD_IRQA_TIMER_1)) {
+		t1_missed--;
+		iomd.irqa.status |= IOMD_IRQA_TIMER_1;
+		updateirqs();
+	}
 
-        iomd.t1.counter -= 4000;
-        while (iomd.t1.counter < 0 && iomd.t1.in_latch)
-        {
-                iomd.t1.counter += iomd.t1.in_latch;
-                iomd.irqa.status |= IOMD_IRQA_TIMER_1;
-                updateirqs();
-        }
-#if 0
         if (soundinited && sndon)
         {
+                /* Pass on what is waiting, as soon as there is room for it */
+                sound_buffer_update();
+
                 soundcount -= 4000;
                 if (soundcount<0)
                 {
@@ -271,7 +327,6 @@ void gentimerirq(void)
 //                        rpclog("soundcount now %i %i\n",soundcount,soundlatch);
                 }
         }
-#endif
         /* Update Podule interrupts */
         runpoduletimers(2); /* 2ms * 500 = 1 sec */
 }
@@ -285,8 +340,6 @@ void gentimerirq(void)
 void
 iomd_write(uint32_t addr, uint32_t val)
 {
-        static int readinc = 0;
-
 	uint32_t reg;
 
 	if (iomd_type == IOMDType_IOMD2) {
@@ -366,17 +419,13 @@ iomd_write(uint32_t addr, uint32_t val)
                 iomd.t0.in_latch = (iomd.t0.in_latch & 0xff) | ((val & 0xff) << 8);
                 break;
         case IOMD_0x048_T0GO: /* Timer 0 Go command */
+                updatetimers();
                 iomd.t0.counter = iomd.t0.in_latch - 1;
+                t0_missed = 0;
                 break;
         case IOMD_0x04C_T0LAT: /* Timer 0 Latch command */
-                readinc ^= 1;
+                updatetimers();
                 iomd.t0.out_latch = iomd.t0.counter;
-                if (readinc) {
-                        iomd.t0.counter--;
-                        if (iomd.t0.counter < 0) {
-                                iomd.t0.counter += iomd.t0.in_latch;
-                        }
-                }
                 break;
 
         case IOMD_0x050_T1LOW: /* Timer 1 low bits */
@@ -386,17 +435,13 @@ iomd_write(uint32_t addr, uint32_t val)
                 iomd.t1.in_latch = (iomd.t1.in_latch & 0xff) | ((val & 0xff) << 8);
                 break;
         case IOMD_0x058_T1GO: /* Timer 1 Go command */
+                updatetimers();
                 iomd.t1.counter = iomd.t1.in_latch - 1;
+                t1_missed = 0;
                 break;
         case IOMD_0x05C_T1LAT: /* Timer 1 Latch command */
-                readinc ^= 1;
+                updatetimers();
                 iomd.t1.out_latch = iomd.t1.counter;
-                if (readinc) {
-                        iomd.t1.counter--;
-                        if (iomd.t1.counter < 0) {
-                                iomd.t1.counter += iomd.t1.in_latch;
-                        }
-                }
                 break;
 
         case IOMD_0x068_IRQMSKC: /* IRQC mask (ARM7500/FE) */
@@ -499,17 +544,16 @@ iomd_write(uint32_t addr, uint32_t val)
         case IOMD_0x188_SD0CURB: /* Sound DMA 0 CurB */
         case IOMD_0x18C_SD0ENDB: /* Sound DMA 0 EndB */
                 // rpclog("Write sound DMA %08X %02X\n",addr,val);
-              //  iomd.sndstat &= IOMD_DMA_STATUS_BUFFER;
-               // iomd.irqdma.status &= ~IOMD_IRQDMA_SOUND_0;
-                //updateirqs();
-                //soundaddr[(addr>>2)&3]=val;
+                iomd.sndstat &= IOMD_DMA_STATUS_BUFFER;
+                iomd.irqdma.status &= ~IOMD_IRQDMA_SOUND_0;
+                updateirqs();
+                soundaddr[(addr >> 2) & 3] = val;
                 // rpclog("Buffer A start %08X len %08X\nBuffer B start %08X len %08X\n",
                 // soundaddr[0],(soundaddr[1]-soundaddr[0])&0xFFC,soundaddr[2],
                 // (soundaddr[3]-soundaddr[2])&0xFFC);
                 return;
         case IOMD_0x190_SD0CR: /* Sound DMA 0 Control */
 // rpclog("Write sound CTRL %08X %02X\n",addr,val);
-#if 0
                 if (val&0x80)
                 {
                         iomd.sndstat = IOMD_DMA_STATUS_INTERRUPT |
@@ -519,7 +563,6 @@ iomd_write(uint32_t addr, uint32_t val)
                         updateirqs();
                 }
                 sndon=val&0x20;
-#endif
                 return;
 
         case IOMD_0x1C0_CURSCUR: /* Cursor DMA Current */
@@ -933,6 +976,8 @@ iomd_reset(IOMDType type)
         iomd.t1.counter = 0xffff;
         iomd.t0.in_latch = 0xffff;
         iomd.t1.in_latch = 0xffff;
+        t0_missed = 0;
+        t1_missed = 0;
 
 	if (iomd_type == IOMDType_ARM7500 || iomd_type == IOMDType_ARM7500FE) {
 		/* ARM7500/ARM7500FE only */

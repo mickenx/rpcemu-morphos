@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <assert.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -41,7 +42,31 @@ static uint32_t poduleromsize = 0;
 static uint32_t chunkbase;
 static uint32_t filebase;
 
-static const char description[] = "RPCEmu additional ROM";
+static const char description[] = "RPCEmu Support";
+
+/* The scroll wheel, for the RISC OS module ScrollWheel. Same interface as in RPCEmu 0.9.5 */
+#define WHEEL_MAX_PENDING 10 /* Don't go on scrolling for long after the wheel has stopped */
+#define WHEEL_INTERVAL    10 /* Calls of podulerom_mouse_wheel_poll(), 2 ms each */
+
+/* The module itself is built into the program, see riscos-progs/ScrollWheel */
+__asm__(
+	"	.section .rodata\n"
+	"	.balign 4\n"
+	"	.globl scrollwheel_module\n"
+	"scrollwheel_module:\n"
+	"	.incbin \"riscos-progs/ScrollWheel/scrollwheel,ffa\"\n"
+	"	.globl scrollwheel_module_end\n"
+	"scrollwheel_module_end:\n"
+	"	.balign 4\n"
+	"	.previous\n"
+);
+extern const uint8_t scrollwheel_module[], scrollwheel_module_end[];
+
+static podule *self = NULL;
+static uint8_t message[2];	/* Type (1 = wheel), and amount */
+static int enable = 0;		/* Set by the module when it is ready */
+static int wheel_pending = 0;	/* Steps not sent yet, positive is up */
+static int wheel_wait = 0;
 
 /**
  *
@@ -82,9 +107,33 @@ makechunk(uint8_t type, uint32_t filebase, uint32_t size)
 }
 
 /**
+ * Podule byte write function for podulerom
+ *
+ * @param p    podule pointer
+ * @param easi Write to EASI space or to regular IO space
+ * @param addr Address of byte to write
+ * @param val  Value of byte
+ */
+static void
+writepodulerom(podule *p, int easi, uint32_t addr, uint8_t val)
+{
+	if (!easi) {
+		switch (addr & 0x3ffc) {
+		case 0: /* Interrupt clear, writepoduleb() passes it on */
+			p->irq = 0;
+			break;
+		case 4: /* Enable */
+			enable = (val != 0);
+			rpclog("Scroll wheel: %s by RISC OS\n", enable ? "switched on" : "switched off");
+			break;
+		}
+	}
+}
+
+/**
  * Podule byte read function for podulerom
  *
- * @param p    podule pointer (unused)
+ * @param p    podule pointer
  * @param easi Read from EASI space or from regular IO space
  * @param addr Address of byte to read
  * @return Contents of byte
@@ -92,14 +141,23 @@ makechunk(uint8_t type, uint32_t filebase, uint32_t size)
 static uint8_t
 readpodulerom(podule *p, int easi, uint32_t addr)
 {
-	NOT_USED(p);
-
 	if (easi && (poduleromsize > 0)) {
 		addr = (addr & 0x00ffffff) >> 2;
 		if (addr < poduleromsize) {
 			return podulerom[addr];
 		}
 		return 0x00;
+	} else if (!easi) {
+		switch (addr & 0x3ffc) {
+		case 0: /* Interrupt status */
+			return 0xfa | (p->irq ? 1 : 0);
+		case 4: /* Message (low) */
+			return message[0];
+		case 8: /* Message (high) */
+			return message[1];
+		default:
+			return 0;
+		}
 	}
 	return 0xff;
 }
@@ -112,7 +170,71 @@ readpodulerom(podule *p, int easi, uint32_t addr)
 void
 podulerom_reset(void)
 {
-	addpodule(NULL, NULL, NULL, NULL, NULL, readpodulerom, NULL, NULL, 0);
+	self = addpodule(NULL, NULL, writepodulerom, NULL, NULL, readpodulerom, NULL, NULL, 0);
+
+	enable = 0;
+	memset(message, 0, sizeof(message));
+	wheel_pending = 0;
+}
+
+/**
+ * The scroll wheel of the host was moved.
+ *
+ * thread: emulation
+ *
+ * @param steps Number of steps, positive is up (away from the user)
+ */
+void
+podulerom_mouse_wheel_change(int steps)
+{
+	if (self == NULL || !enable) {
+		/* The module isn't there, or not running yet */
+		return;
+	}
+
+	/* A change of direction takes effect at once */
+	if ((steps > 0 && wheel_pending < 0) || (steps < 0 && wheel_pending > 0)) {
+		wheel_pending = 0;
+	}
+	wheel_pending += steps;
+	if (wheel_pending > WHEEL_MAX_PENDING) {
+		wheel_pending = WHEEL_MAX_PENDING;
+	} else if (wheel_pending < -WHEEL_MAX_PENDING) {
+		wheel_pending = -WHEEL_MAX_PENDING;
+	}
+}
+
+/**
+ * Send the next step of the scroll wheel to the RISC OS module, when it has
+ * dealt with the previous one.
+ *
+ * Called every 2 ms.
+ *
+ * thread: emulation
+ */
+void
+podulerom_mouse_wheel_poll(void)
+{
+	if (wheel_wait > 0) {
+		wheel_wait--;
+		return;
+	}
+	if (wheel_pending == 0 || self == NULL || !enable || self->irq) {
+		return;
+	}
+
+	message[0] = 1;
+	if (wheel_pending > 0) {
+		message[1] = 1;
+		wheel_pending--;
+	} else {
+		message[1] = 0xff;
+		wheel_pending++;
+	}
+	wheel_wait = WHEEL_INTERVAL - 1;
+
+	self->irq = 1;
+	rethinkpoduleints();
 }
 
 /**
@@ -125,6 +247,7 @@ void
 initpodulerom(void)
 {
 	int file = 0;
+	int own_scrollwheel = 1; /* Add the built in module? */
 	int i;
 	char romdirectory[512];
 	DIR *dir;
@@ -137,11 +260,9 @@ initpodulerom(void)
 		free(podulerom);
 	}
 	poduleromsize = 0;
-	printf("poduledir %s\n",romdirectory);
 	/* Scan directory for podule files */
 	dir = opendir(romdirectory);
 	if (dir != NULL) {
-		printf("romdir not null\n");
 		while ((d = readdir(dir)) != NULL && file < MAXROMS) {
 			//printf("roms %s\n",d->d_name);
 			const char *ext = rpcemu_file_get_extension(d->d_name);
@@ -153,6 +274,9 @@ initpodulerom(void)
 			if (stat(filepath, &buf) == 0) {
 				/* Skip directories or files with a .txt extension or starting with '.' */
 				if (S_ISREG(buf.st_mode) && (strcasecmp(ext, "txt") != 0) && d->d_name[0] != '.') {
+					if (strncasecmp(d->d_name, "scrollwheel", 11) == 0) {
+						own_scrollwheel = 0; /* Use this one instead */
+					}
 					strcpy(romfns[file++], d->d_name);
 				}
 			}
@@ -165,7 +289,7 @@ initpodulerom(void)
 
 	/* Build podulerom header */
 	chunkbase = 0x10;
-	filebase = chunkbase + 8 * file + 8;
+	filebase = chunkbase + 8 * (file + own_scrollwheel) + 8;
 	poduleromsize = filebase + ((sizeof(description) + 3) & ~3u); /* Word align description string */
 	podulerom = malloc(poduleromsize);
 	if (podulerom == NULL) {
@@ -181,6 +305,8 @@ initpodulerom(void)
 	podulerom[5] = 0; /* Manufacturer, low,  Acorn UK */
 	podulerom[6] = 0; /* Manufacturer, high, Acorn UK */
 	podulerom[7] = 0; /* Reserved */
+
+	podulerom[12] = 1; /* IRQ status bit mask */
 
 	memcpy(podulerom + filebase, description, sizeof(description));
 	makechunk(0xf5, filebase, sizeof(description)); /* f = Device Data, 5 = description */
@@ -226,6 +352,20 @@ initpodulerom(void)
 		       romfns[i],i);
 		makechunk(0x81, filebase, len); /* 8 = Mandatory, Acorn Operating System #0 (RISC OS), 1 = BBC ROM */
 		filebase += ((uint32_t) len + 3) & ~3u;
+	}
+
+	if (own_scrollwheel) {
+		const uint32_t len = (uint32_t) (scrollwheel_module_end - scrollwheel_module);
+
+		poduleromsize += (len + 3) & ~3u;
+		podulerom = realloc(podulerom, poduleromsize);
+		if (podulerom == NULL) {
+			fatal("initpodulerom: Out of Memory");
+		}
+		memcpy(podulerom + filebase, scrollwheel_module, len);
+		makechunk(0x81, filebase, len);
+		filebase += (len + 3) & ~3u;
+		rpclog("Scroll wheel: module for RISC OS added, %lu bytes\n", (unsigned long) len);
 	}
 
 	addpodule(NULL, NULL, NULL, NULL, NULL, readpodulerom, NULL, NULL, 0);
