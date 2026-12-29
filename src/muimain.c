@@ -29,7 +29,10 @@
 #include "podulerom.h"
 #include "podules.h"
 #include "fdc.h"
+#include "disc.h"
+#include "disc-blank.h"
 #include "hostfs.h"
+#include "monitor-file.h"
 #include <clib/macros.h>
 #include <intuition/intuition.h>
 #include <intuition/extensions.h>
@@ -54,9 +57,11 @@
 #include <proto/graphics.h>
 #include <proto/intuition.h>
 #include <proto/gadtools.h>
+#include <libraries/gadtools.h>
 #include <proto/utility.h>
 #include <proto/asl.h>
 #include <proto/muimaster.h>
+#include <mui/Aboutbox_mcc.h>
 #include <exec/io.h>
 
 #include <clib/debug_protos.h>
@@ -155,7 +160,6 @@ volatile BOOL working;
 uint64_t iomdtimer=2000;
 struct MsgPort *winport;
 uint64_t videonext;
-APTR mipscount;
 volatile double mips; /* Written by the emulation thread, once a second */
 /*
 typedef enum {
@@ -167,18 +171,108 @@ typedef enum {
 
 /* Methods of our own class */
 #define MUIM_RPCEmu_Resize (TAG_USER | 0x52500001) /* Fit the window to a new screen mode */
-#define MUIM_RPCEmu_Reset  (TAG_USER | 0x52500002) /* Reset the emulated machine */
 #define MUIM_RPCEmu_Mips   (TAG_USER | 0x52500003) /* Show a new MIPS value */
 #define MUIM_RPCEmu_Fullscreen (TAG_USER | 0x52500004) /* Swap between window and fullscreen */
+#define MUIM_RPCEmu_CheckSize (TAG_USER | 0x52500006) /* Look if the window has the right size */
+#define MUIM_RPCEmu_DiscError (TAG_USER | 0x52500005) /* A disc image couldn't be loaded */
 
-struct MUIP_RPCEmu_Resize { ULONG MethodID; LONG width; LONG height; };
+struct MUIP_RPCEmu_DiscError { ULONG MethodID; LONG drive; const char *reason; };
 
-static volatile BOOL reset_requested = FALSE; /* Set by the Reset button, handled by the emulation thread */
+/* The menu */
+enum {
+	ID_RESET = 1, ID_ABOUT, ID_ABOUTMUI, ID_ICONIFY, ID_DISC0, ID_DISC1,
+	ID_BLANK0,					/* And the other types of disc */
+	ID_BLANK1 = ID_BLANK0 + DISC_BLANK_TYPES,
+	ID_BLANK_END = ID_BLANK1 + DISC_BLANK_TYPES
+};
+
+/* The types of disc, in the order of disc-blank.c */
+#define BLANK_ITEMS(id) \
+	{ NM_SUB,   "ADFS E 800K...",   0,   0, 0, (APTR) ((id) + 0) }, \
+	{ NM_SUB,   "ADFS F 1600K...",  0,   0, 0, (APTR) ((id) + 1) }, \
+	{ NM_SUB,   "ADFS L 640K...",   0,   0, 0, (APTR) ((id) + 2) }, \
+	{ NM_SUB,   "DOS 720K...",      0,   0, 0, (APTR) ((id) + 3) }, \
+	{ NM_SUB,   "DOS 1440K...",     0,   0, 0, (APTR) ((id) + 4) }
+
+static struct NewMenu menu[] =
+{
+	{ NM_TITLE, "Project",          0,   0, 0, NULL },
+	{ NM_ITEM,  "Reset",            0,   0, 0, (APTR) ID_RESET },
+	{ NM_ITEM,  NM_BARLABEL,        0,   0, 0, NULL },
+	{ NM_ITEM,  "About...",         "?", 0, 0, (APTR) ID_ABOUT },
+	{ NM_ITEM,  "About MUI...",     0,   0, 0, (APTR) ID_ABOUTMUI },
+	{ NM_ITEM,  NM_BARLABEL,        0,   0, 0, NULL },
+	{ NM_ITEM,  "Iconify",          "I", 0, 0, (APTR) ID_ICONIFY },
+	{ NM_ITEM,  "Quit",             "Q", 0, 0, (APTR) MUIV_Application_ReturnID_Quit },
+
+	{ NM_TITLE, "Disc",             0,   0, 0, NULL },
+	{ NM_ITEM,  "Load Drive :0...", "0", 0, 0, (APTR) ID_DISC0 },
+	{ NM_ITEM,  "Load Drive :1...", "1", 0, 0, (APTR) ID_DISC1 },
+	{ NM_ITEM,  NM_BARLABEL,        0,   0, 0, NULL },
+	{ NM_ITEM,  "Create Blank Drive :0", 0, 0, 0, NULL },
+	BLANK_ITEMS(ID_BLANK0),
+	{ NM_ITEM,  "Create Blank Drive :1", 0, 0, 0, NULL },
+	BLANK_ITEMS(ID_BLANK1),
+
+	{ NM_END,   NULL,               0,   0, 0, NULL }
+};
+
+/* Shown by the about window. That needs a version with two numbers, and the
+   copyright has to start with the real copyright sign and a space */
+#define ABOUT_VERSION     "$VER: RPCEmu 0.9 (29.12.2026)"
+#define ABOUT_COPYRIGHT   "\xa9 2005-2020 RPCEmu Developers"
+#define ABOUT_AUTHOR      "Michael Grunditz, Stefan Blixth"
+#define ABOUT_DESCRIPTION "Emulator of the Acorn Risc PC"
+
+#define ABOUT_CREDITS \
+	"\33bMorphOS version:\33n\n" \
+	"\tMichael Grunditz\n" \
+	"\tStefan Blixth\n\n" \
+	"\33bBased on:\33n\n" \
+	"\tRPCEmu " VERSION "\n" \
+	"\twww.marutan.net/rpcemu\n\n" \
+	"\33bLicense:\33n\n" \
+	"\tGNU General Public License,\n" \
+	"\tversion 2"
+
+/* For the plain requester, if there is no Aboutbox.mcc */
+#define ABOUT_TEXT \
+	"\33c\33bRPCEmu for MorphOS\33n\n\n" \
+	ABOUT_DESCRIPTION ", based on RPCEmu " VERSION "\n" \
+	"Copyright 2005-2020 RPCEmu Developers\n\n" \
+	"MorphOS version by Michael Grunditz and Stefan Blixth\n\n" \
+	"Released under the terms of the\n" \
+	"GNU General Public License, version 2\n\n" \
+	"https://www.marutan.net/rpcemu/"
+
+/* MUI doesn't copy the title of a window. The two buffers are used in turns, so
+   that the text that is shown is never changed */
+static char window_titles[2][64] = { "RPCEmu for MorphOS", "" };
+static int window_title = 0;
+
+/* Shown on the Ambient desktop while the program is iconified */
+static struct DiskObject *app_icon = NULL;
+
+/**
+ * Only after the application is disposed, which uses it.
+ */
+static void
+app_icon_free(void)
+{
+	if (app_icon != NULL)
+	{
+		FreeDiskObject(app_icon);
+		app_icon = NULL;
+	}
+}
+
+static volatile BOOL reset_requested = FALSE; /* Set by the menu, handled by the emulation thread */
 
 struct Data {
 	int sizex;
 	int sizey;
 	BOOL showpointer;
+	BOOL rightbutton;	/* The right mouse button is held down for RISC OS */
 };
 int updatemips = 0; /**< bool of whether to update the mips speed in the program title bar */
 Perf perf = {
@@ -271,6 +365,11 @@ stop_threads(void)
 static volatile UBYTE key_events[KEY_EVENTS];
 static volatile unsigned key_put = 0, key_get = 0;
 
+/* Disc images on their way from the main task to the emulation thread */
+static pthread_mutex_t disc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char disc_request[2][512];
+static volatile BOOL disc_requested = FALSE;
+
 /* Pseudo key code: the window is no longer active, release all keys */
 #define KEY_RELEASE_ALL 0xff
 
@@ -347,6 +446,44 @@ key_events_process(void)
 }
 
 /**
+ * Put the disc images chosen in the menu into the emulated floppy drives.
+ *
+ * thread: emulation
+ */
+static void
+disc_requests_process(void)
+{
+	static char name[512];
+	int drive;
+
+	for (drive = 0; drive < 2; drive++)
+	{
+		const char *reason;
+
+		pthread_mutex_lock(&disc_mutex);
+		strcpy(name, disc_request[drive]);
+		disc_request[drive][0] = '\0';
+		if (drive == 0)
+		{
+			disc_requested = FALSE; /* Both are looked at now */
+		}
+		pthread_mutex_unlock(&disc_mutex);
+
+		if (name[0] == '\0')
+		{
+			continue;
+		}
+		reason = fdc_image_load(name, drive);
+		if (reason != NULL)
+		{
+			printf("Floppy drive %d: %s: %s\n", drive, name, reason);
+			DoMethod(app, MUIM_Application_PushMethod, MyObj, 3,
+			         MUIM_RPCEmu_DiscError, drive, reason);
+		}
+	}
+}
+
+/**
  * Tell the user about the error passed to fatal(), if there was one.
  *
  * thread: main
@@ -392,6 +529,8 @@ fatal(const char *format, ...)
 		}
 		if (FindTask(NULL) != video_task)
 		{
+			fdc_image_eject(0);
+			fdc_image_eject(1);
 			network_morphos_close();
 			sound_thread_close();
 		}
@@ -403,6 +542,7 @@ fatal(const char *format, ...)
 	display_close();
 	window_forget();
 	MUI_DisposeObject(app);
+	app_icon_free();
 	MUI_DeleteCustomClass(mcc);
 	exit(20);
 }
@@ -413,25 +553,40 @@ fatal(const char *format, ...)
 /***************************************************************************/
 
 /* All of this is only changed by the main task. The video thread reads
-   display_ready and fullscreen_screen while it holds video_mutex, so the main
+   display_ready, picture_shown and fullscreen_screen while it holds video_mutex, so the main
    task must hold it as well when it changes them. */
 static BOOL display_ready = TRUE;               /* The window is open, it may be drawn in */
+static BOOL picture_shown = FALSE;              /* MUI shows the picture, FALSE while iconified */
 static struct Screen *fullscreen_screen = NULL; /* Our own screen, NULL in window mode */
 static int picture_width = 640;                 /* Size of the current screen mode of RISC OS */
 static int picture_height = 480;
-static APTR toolbar;                            /* The row with the Reset button and the MIPS */
+
+/* The size the emulation thread has asked for last */
+static volatile int wanted_width = 640;
+static volatile int wanted_height = 480;
+
+/* How often the window may still be corrected in this screen mode, if it doesn't
+   have the right size, and how often that has failed in a row */
+#define WINDOW_FIT_TRIES 10
+static int window_fit_tries = WINDOW_FIT_TRIES;
+static int window_fit_failed = 0;
+
+/* A change of the window needs a moment, don't look at its size before that */
+#define WINDOW_FIT_WAIT 200000 /* us */
+static uint64_t window_fit_time = 0;
+
+/* After a new screen mode the size is not only checked once a second, but also
+   this often, at these intervals. Only used by the emulation thread */
+#define EARLY_CHECKS 4
+#define EARLY_CHECK_INTERVAL 250000 /* us */
+static int early_checks = 0;
+static uint64_t early_check_time;
 
 /* The way back to window mode */
 static struct Screen *window_screen = NULL;     /* The screen the window was on */
 static BOOL window_screen_locked = FALSE;
 static LONG window_left, window_top;
-static LONG window_max_width, window_max_height; /* Largest picture that fits on that screen */
-
-/* Set after fullscreen mode: the object then has exactly the size of the
-   picture. MUI remembers the size of the fullscreen window, and if the window
-   gets its size only after it is opened again, the layout stays that of the
-   fullscreen window: the bottom of the picture was missing. */
-static BOOL window_fixed_size = FALSE;
+static LONG window_max_width, window_max_height; /* Largest picture that fits on that screen, 0 if not known yet */
 
 /**
  * Where to draw the picture, in the coordinates of the window. In fullscreen
@@ -450,7 +605,7 @@ static BOOL window_fixed_size = FALSE;
 int
 display_get_area(int picture_w, int picture_h, int *left, int *top, int *width, int *height)
 {
-	if (!display_ready)
+	if (!display_ready || !picture_shown)
 	{
 		return 0;
 	}
@@ -540,6 +695,16 @@ fullscreen_open_screen(struct Screen *desktop)
 }
 
 /**
+ * Find out how large a picture can be in window mode.
+ */
+static void
+window_find_max(struct Window *w)
+{
+	window_max_width = w->WScreen->Width - (w->Width - _mwidth(MyObj));
+	window_max_height = w->WScreen->Height - (w->Height - _mheight(MyObj));
+}
+
+/**
  * Remember where the window is, and keep its screen from being closed while the
  * window is on ours.
  */
@@ -553,8 +718,7 @@ window_remember(struct Window *w)
 	window_screen = w->WScreen;
 	window_left = w->LeftEdge;
 	window_top = w->TopEdge;
-	window_max_width = window_screen->Width - (w->Width - _mwidth(MyObj));
-	window_max_height = window_screen->Height - (w->Height - _mheight(MyObj));
+	window_find_max(w);
 
 	list = LockPubScreenList();
 	for (node = (struct PubScreenNode *) list->lh_Head; node->psn_Node.ln_Succ != NULL;
@@ -614,18 +778,17 @@ display_open(struct Screen *screen)
 
 	/* Not ready to be drawn in yet, but the size limits depend on the mode */
 	display_set_ready(FALSE, screen);
-	window_fixed_size = !full;
 
-	set(toolbar, MUIA_ShowMe, !full);
 	SetAttrs(window,
 	         MUIA_Window_Screen,      full ? screen : window_screen,
 	         MUIA_Window_Borderless,  full,
 	         MUIA_Window_DragBar,     !full,
 	         MUIA_Window_CloseGadget, !full,
 	         MUIA_Window_DepthGadget, !full,
-	         MUIA_Window_Title,       full ? NULL : "RPCEmu for MorphOS",
+	         MUIA_Window_Title,       full ? NULL : window_titles[window_title],
 	         MUIA_Window_LeftEdge,    full ? 0 : window_left,
 	         MUIA_Window_TopEdge,     full ? 0 : window_top,
+	         MUIA_Window_NoMenus,     full, /* The right button is for RISC OS */
 	         full ? MUIA_Window_Width : TAG_IGNORE,  full ? screen->Width : 0,
 	         full ? MUIA_Window_Height : TAG_IGNORE, full ? screen->Height : 0,
 	         TAG_DONE);
@@ -718,6 +881,26 @@ display_switch(BOOL full)
 	DoMethod(app, MUIM_Application_ReturnID, MUIV_Application_ReturnID_Quit);
 }
 
+/**
+ * Close the window and open it again in the same place. MUI then has to work out
+ * its size from the beginning.
+ *
+ * thread: main
+ */
+static void
+window_reopen(void)
+{
+	window_remember(win);
+	key_event_put(KEY_RELEASE_ALL);
+	mouse_mouse_release(1 | MOUSE_ADJUST | MOUSE_MENU);
+	display_close();
+	if (!display_open(NULL))
+	{
+		printf("Could not open the window again.\n");
+		DoMethod(app, MUIM_Application_ReturnID, MUIV_Application_ReturnID_Quit);
+	}
+}
+
 
 /***************************************************************************/
 /* Here is the beginning of our new class...                               */
@@ -772,11 +955,11 @@ SAVEDS ULONG mAskMinMax(struct IClass *cl,Object *obj,struct MUIP_AskMinMax *msg
 
 	msg->MinMaxInfo->MinWidth  += 100;
 	msg->MinMaxInfo->DefWidth  += 640;
-	msg->MinMaxInfo->MaxWidth  += 1920;
+	msg->MinMaxInfo->MaxWidth  += 4096;
 
 	msg->MinMaxInfo->MinHeight += 40;
 	msg->MinMaxInfo->DefHeight += 400; //480;
-	msg->MinMaxInfo->MaxHeight += 1080;
+	msg->MinMaxInfo->MaxHeight += 4096;
 
 	if (fullscreen_screen != NULL)
 	{
@@ -786,11 +969,22 @@ SAVEDS ULONG mAskMinMax(struct IClass *cl,Object *obj,struct MUIP_AskMinMax *msg
 		msg->MinMaxInfo->MaxWidth  = MUI_MAXMAX;
 		msg->MinMaxInfo->MaxHeight = MUI_MAXMAX;
 	}
-	else if (window_fixed_size)
+	else
 	{
-		/* The window can't be larger than its screen */
-		const LONG width = MAX(100, MIN(picture_width, window_max_width));
-		const LONG height = MAX(40, MIN(picture_height, window_max_height));
+		/* Exactly the size of the picture. MUI remembers the last size of the
+		   window, also that of the fullscreen window and from the last time
+		   the emulator was used, and would open it with that otherwise.
+		   The window can't be larger than its screen */
+		LONG width = picture_width;
+		LONG height = picture_height;
+
+		if (window_max_width > 0 && window_max_height > 0)
+		{
+			width = MIN(width, window_max_width);
+			height = MIN(height, window_max_height);
+		}
+		width = MAX(100, width);
+		height = MAX(40, height);
 
 		msg->MinMaxInfo->MinWidth  += width - 100; /* Added above */
 		msg->MinMaxInfo->DefWidth   = msg->MinMaxInfo->MinWidth;
@@ -852,9 +1046,41 @@ SAVEDS ULONG mSetup(struct IClass *cl,Object *obj,Msg msg)
 	if (!(DoSuperMethodA(cl,obj,msg)))
 		return(FALSE);
 
-	MUI_RequestIDCMP(obj,IDCMP_MOUSEBUTTONS|IDCMP_RAWKEY|IDCMP_MOUSEMOVE|IDCMP_INACTIVEWINDOW);
+	MUI_RequestIDCMP(obj,IDCMP_MOUSEBUTTONS|IDCMP_RAWKEY|IDCMP_MOUSEMOVE|IDCMP_INACTIVEWINDOW|IDCMP_ACTIVEWINDOW);
 
 	return(TRUE);
+}
+
+
+/*
+** MUI calls these whenever the window opens and closes, also when the program
+** is iconified, and around a new layout. The video thread may only draw between
+** them: mHide() waits until it has finished.
+*/
+
+static void picture_set_shown(BOOL shown)
+{
+	pthread_mutex_lock(&video_mutex);
+	picture_shown = shown;
+	pthread_mutex_unlock(&video_mutex);
+}
+
+SAVEDS ULONG mShow(struct IClass *cl,Object *obj,Msg msg)
+{
+	if (!(DoSuperMethodA(cl,obj,msg)))
+		return(FALSE);
+
+	win = _window(obj); /* A new one after the program was iconified */
+	picture_set_shown(TRUE);
+	vidc_request_redraw(); /* Nothing was drawn while it was hidden */
+	return(TRUE);
+}
+
+SAVEDS ULONG mHide(struct IClass *cl,Object *obj,Msg msg)
+{
+	picture_set_shown(FALSE);
+	win = NULL;
+	return(DoSuperMethodA(cl,obj,msg));
 }
 
 
@@ -864,9 +1090,44 @@ SAVEDS ULONG mCleanup(struct IClass *cl,Object *obj,Msg msg)
 
 	/* The window is going away, a new one starts with the normal pointer */
 	data->showpointer = TRUE;
+	data->rightbutton = FALSE;
 
-	MUI_RejectIDCMP(obj,IDCMP_MOUSEBUTTONS|IDCMP_RAWKEY|IDCMP_MOUSEMOVE|IDCMP_INACTIVEWINDOW);
+	MUI_RejectIDCMP(obj,IDCMP_MOUSEBUTTONS|IDCMP_RAWKEY|IDCMP_MOUSEMOVE|IDCMP_INACTIVEWINDOW|IDCMP_ACTIVEWINDOW);
 	return(DoSuperMethodA(cl,obj,msg));
+}
+
+
+/*
+** Above the picture the pointer is drawn by RISC OS and the right mouse button
+** is for RISC OS, everywhere else that button opens our menu.
+*/
+
+static void pointer_update(Object *obj, struct Data *data, BOOL above)
+{
+	struct Window *w = _window(obj);
+
+	if (above == !data->showpointer)
+	{
+		return;
+	}
+	SetWindowPointer(w, WA_PointerType,
+	                 above ? POINTERTYPE_INVISIBLE : POINTERTYPE_NORMAL, TAG_DONE);
+	data->showpointer = !above;
+
+	if (fullscreen_screen == NULL)
+	{
+		set(window, MUIA_Window_NoMenus, above);
+	}
+	Forbid();
+	if (above)
+	{
+		w->Flags |= WFLG_RMBTRAP;
+	}
+	else if (fullscreen_screen == NULL)
+	{
+		w->Flags &= ~WFLG_RMBTRAP;
+	}
+	Permit();
 }
 
 
@@ -890,7 +1151,6 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 		{
        case IDCMP_RAWKEY:
             {
-                printf("key: 0x%x\n",imsg->Code);
                 /* Left Alt + Return, not for RISC OS. The window can't be closed
                    while it handles a key, so this is done a moment later */
                 if ((imsg->Code == RAWKEY_RETURN || imsg->Code == RAWKEY_KP_ENTER) &&
@@ -915,18 +1175,19 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 			 /* The release of keys that are still down goes to another window */
 			 key_event_put(KEY_RELEASE_ALL);
 			 break;
+		 case IDCMP_ACTIVEWINDOW:
+			 /* The pointer may be somewhere else than when it was last active */
+			 pointer_update(obj, data, _isinpicture(mx, my));
+			 break;
 		 case IDCMP_MOUSEMOVE:
 		 {
 
-			 /* Hide the host pointer above the picture, where RISC OS draws its own */
-			 BOOL show = !_isinpicture(mx, my);
 			 int left, top, width, height;
 
-			 if (show != data->showpointer)
+			 /* Not while RISC OS has the right button, its release would get lost */
+			 if (!data->rightbutton)
 			 {
-				 SetWindowPointer(_window(obj), WA_PointerType,
-				                  show ? POINTERTYPE_NORMAL : POINTERTYPE_INVISIBLE, TAG_DONE);
-				 data->showpointer = show;
+				 pointer_update(obj, data, _isinpicture(mx, my));
 			 }
 
 			 if (display_get_area(picture_width, picture_height, &left, &top, &width, &height))
@@ -940,7 +1201,7 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 			 switch (imsg->Code)
 			 {
 				 case SELECTDOWN:
-					 /* Clicks on the Reset button etc. are not for RISC OS */
+					 /* Clicks on the frame are not for RISC OS */
 					 if (_isinpicture(mx, my))
 						 mouse_mouse_press(1);
 					 break;
@@ -951,9 +1212,13 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 				    button is Adjust, unless the option swapmouse is given */
 				 case MENUDOWN:
 					 if (_isinpicture(mx, my))
+					 {
+						 data->rightbutton = TRUE;
 						 mouse_mouse_press(swap_mouse ? MOUSE_MENU : MOUSE_ADJUST);
+					 }
 					 break;
 				 case MENUUP:
+					 data->rightbutton = FALSE;
 					 mouse_mouse_release(swap_mouse ? MOUSE_MENU : MOUSE_ADJUST);
 					 break;
 				 case MIDDLEDOWN:
@@ -979,65 +1244,397 @@ SAVEDS ULONG mHandleInput(struct IClass *cl,Object *obj,struct MUIP_HandleInput 
 
 
 /*
+** The size the window needs for the picture. It can't be larger than its screen.
+*/
+
+static void window_wanted_size(Object *obj, struct Window *w, LONG *width, LONG *height)
+{
+	/* Above the picture is the title bar, but below it
+	   only the object's frame and the window border */
+	*width  = _mleft(obj)*2 + picture_width;
+	*height = _mtop(obj) + picture_height
+	        + (_bottom(obj) - _mbottom(obj)) + w->BorderBottom;
+
+	*width  = MIN(*width, w->WScreen->Width);
+	*height = MIN(*height, w->WScreen->Height);
+}
+
+
+/*
+** Let MUI ask for the size of the picture again. It then resizes the window.
+*/
+
+static void window_layout(Object *obj)
+{
+	Object *parent = NULL;
+
+	get(obj, MUIA_Parent, &parent);
+	if (parent && DoMethod(parent, MUIM_Group_InitChange))
+	{
+		DoMethod(parent, MUIM_Group_ExitChange);
+	}
+}
+
+
+/*
+** Now and then the window doesn't get the size it was told to, or loses it again
+** a moment later, mostly when the screen mode changes while RISC OS starts.
+** Called once a second, and more often after a new screen mode. It never stops
+** looking, as the size may be right at first.
+*/
+
+static uint64_t time_now_us(void)
+{
+	struct timeval now;
+
+	GetSysTime((APTR) &now);
+	return (uint64_t) now.tv_secs * 1000000 + now.tv_micro;
+}
+
+static void window_check_size(Object *obj)
+{
+	struct Window *w = win;
+	LONG width, height, inner_width, inner_height, left, top;
+
+	/* Also not while the program is iconified */
+	if (fullscreen_screen != NULL || w == NULL)
+	{
+		return;
+	}
+	window_wanted_size(obj, w, &width, &height);
+	inner_width  = width - _mleft(obj)*2;
+	inner_height = height - _mtop(obj) - (_bottom(obj) - _mbottom(obj)) - w->BorderBottom;
+	if (w->Width == width && w->Height == height &&
+	    _mwidth(obj) == inner_width && _mheight(obj) == inner_height)
+	{
+		window_fit_failed = 0;
+		return;
+	}
+	if (window_fit_tries == 0 || time_now_us() - window_fit_time < WINDOW_FIT_WAIT)
+	{
+		return;
+	}
+	window_fit_time = time_now_us();
+	window_fit_tries--;
+	window_fit_failed++;
+	printf("Window: is %dx%d instead of %dx%d, picture %dx%d instead of %dx%d, "
+	       "limits %dx%d to %dx%d, correction %d\n",
+	       (int) w->Width, (int) w->Height, (int) width, (int) height,
+	       (int) _mwidth(obj), (int) _mheight(obj), (int) inner_width, (int) inner_height,
+	       (int) w->MinWidth, (int) w->MinHeight,
+	       (int) (UWORD) w->MaxWidth, (int) (UWORD) w->MaxHeight, window_fit_failed);
+
+	switch (window_fit_failed)
+	{
+		case 1:
+			window_layout(obj);
+			break;
+		case 2:
+			/* It has to fit on the screen, or nothing is changed */
+			left = MAX(0, MIN(w->LeftEdge, w->WScreen->Width - width));
+			top  = MAX(0, MIN(w->TopEdge, w->WScreen->Height - height));
+			ChangeWindowBox(w, left, top, width, height);
+			break;
+		case 3:
+			window_reopen();
+			break;
+		default:
+			window_fit_tries = 0; /* Nothing helps, wait for the next screen mode */
+			break;
+	}
+	vidc_request_redraw();
+}
+
+
+/*
 ** Fit the window to a new screen mode. Always runs in the main task, see
 ** vidc_request_resize().
 */
 
-SAVEDS ULONG mResize(struct IClass *cl,Object *obj,struct MUIP_RPCEmu_Resize *msg)
+SAVEDS ULONG mResize(struct IClass *cl,Object *obj,Msg msg)
 {
-	struct Window *w = NULL;
+	const int new_width = wanted_width;
+	const int new_height = wanted_height;
 
-	if (fullscreen_screen != NULL && msg->width == picture_width && msg->height == picture_height)
+	if (fullscreen_screen != NULL && new_width == picture_width && new_height == picture_height)
 	{
 		return(0); /* The screen already has this size */
 	}
-	picture_width = msg->width;
-	picture_height = msg->height;
+	if (fullscreen_screen != NULL && win == NULL)
+	{
+		return(0); /* Hidden, mMips() tries again when it is back */
+	}
+	picture_width = new_width;
+	picture_height = new_height;
 	if (fullscreen_screen != NULL)
 	{
 		display_switch(TRUE); /* To a screen of the new size */
 		return(0);
 	}
-	if (window_fixed_size)
-	{
-		/* Let MUI ask for the size again, it then resizes the window itself */
-		Object *parent = NULL;
+	window_fit_tries = WINDOW_FIT_TRIES;
+	window_fit_failed = 0;
+	window_fit_time = time_now_us();
+	window_layout(obj);
+	return(0);
+}
 
-		get(obj, MUIA_Parent, &parent);
-		if (parent && DoMethod(parent, MUIM_Group_InitChange))
-		{
-			DoMethod(parent, MUIM_Group_ExitChange);
-		}
-		return(0);
+
+/*
+** Show the MIPS value the emulation thread has measured, and the average since
+** the start, in the title bar.
+*/
+
+SAVEDS ULONG mMips(struct IClass *cl,Object *obj,Msg msg)
+{
+	static double total = 0.0;
+	static ULONG count = 0;
+	const double now = mips;
+	const int next = !window_title;
+
+	total += now;
+	count++;
+	snprintf(window_titles[next], sizeof(window_titles[next]),
+	         "RPCEmu - MIPS: %.1f AVG: %.1f", now, total / count);
+	window_title = next;
+	if (fullscreen_screen == NULL)
+	{
+		set(window, MUIA_Window_Title, window_titles[next]);
 	}
 
-	get(window, MUIA_Window_Window, &w);
-	if (w)
+	if (wanted_width != picture_width || wanted_height != picture_height)
 	{
-		/* Above the picture are the title bar and the button row, but below it
-		   only the object's frame and the window border */
-		LONG width  = _mleft(obj)*2 + msg->width;
-		LONG height = _mtop(obj) + msg->height
-		            + (_bottom(obj) - _mbottom(obj)) + w->BorderBottom;
-
-		set(window, MUIA_Window_Height, height);
-		set(window, MUIA_Window_Width, width);
+		mResize(cl, obj, msg); /* The request got lost */
+	}
+	else
+	{
+		window_check_size(obj);
 	}
 	return(0);
 }
 
 
 /*
-** Show the MIPS value the emulation thread has measured.
+** A disc image couldn't be loaded. Always runs in the main task.
 */
 
-SAVEDS ULONG mMips(struct IClass *cl,Object *obj,Msg msg)
+SAVEDS ULONG mDiscError(struct IClass *cl,Object *obj,struct MUIP_RPCEmu_DiscError *msg)
 {
-	char text[32];
+	ULONG params[2];
 
-	snprintf(text, sizeof(text), "mips: %0.2f", mips);
-	set(mipscount, MUIA_Text_Contents, text); /* MUI makes its own copy */
+	params[0] = msg->drive;
+	params[1] = (ULONG) msg->reason;
+	MUI_RequestA(app, window, 0, "RPCEmu", "*_OK",
+	             "\33cThe disc image for drive :%ld can't be used.\n\n%s", params);
 	return(0);
+}
+
+
+/*
+** Ask for the name of a disc image, to load it or to create a new one.
+*/
+
+static struct FileRequester *disc_requester = NULL; /* Kept, it remembers the drawer */
+
+static BOOL disc_ask_name(const char *title, BOOL save, const char *initial, char *name, ULONG size)
+{
+	if (disc_requester == NULL)
+	{
+		disc_requester = (struct FileRequester *) MUI_AllocAslRequestTags(ASL_FileRequest,
+			ASLFR_InitialPattern, (ULONG) "#?.(adf|adl|img|hfe)",
+			ASLFR_DoPatterns,     TRUE,
+			ASLFR_RejectIcons,    TRUE,
+			TAG_DONE);
+	}
+	if (disc_requester == NULL ||
+	    !MUI_AslRequestTags(disc_requester,
+	                        ASLFR_Window,      (ULONG) win,
+	                        ASLFR_TitleText,   (ULONG) title,
+	                        ASLFR_DoSaveMode,  save,
+	                        ASLFR_InitialFile, (ULONG) initial,
+	                        TAG_DONE) ||
+	    disc_requester->fr_File == NULL || disc_requester->fr_File[0] == '\0')
+	{
+		return FALSE;
+	}
+
+	name[0] = '\0';
+	if (disc_requester->fr_Drawer != NULL)
+	{
+		strncpy(name, (const char *) disc_requester->fr_Drawer, size - 1);
+		name[size - 1] = '\0';
+	}
+	if (!AddPart((STRPTR) name, disc_requester->fr_File, size))
+	{
+		DisplayBeep(NULL);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+
+/*
+** Ask the emulation thread to put a disc image into one of the floppy drives.
+*/
+
+static void disc_insert(int drive, const char *name)
+{
+	pthread_mutex_lock(&disc_mutex);
+	strcpy(disc_request[drive], name);
+	disc_requested = TRUE;
+	pthread_mutex_unlock(&disc_mutex);
+}
+
+
+/*
+** Let the user choose a disc image for one of the floppy drives.
+*/
+
+static void disc_choose(int drive)
+{
+	char name[sizeof(disc_request[0])];
+
+	if (disc_ask_name(drive ? "Load disc image, drive :1" : "Load disc image, drive :0",
+	                  FALSE, "", name, sizeof(name)))
+	{
+		disc_insert(drive, name);
+	}
+}
+
+
+/*
+** Create a blank disc image, and put it into one of the floppy drives.
+*/
+
+static void disc_create(int drive, int type)
+{
+	const char *extension = disc_blank_extension(type);
+	char name[sizeof(disc_request[0])];
+	char initial[16];
+	size_t length;
+	ULONG params[1];
+	BPTR lock;
+
+	snprintf(initial, sizeof(initial), "Blank%s", extension);
+	if (!disc_ask_name(drive ? "Create blank disc image, drive :1" : "Create blank disc image, drive :0",
+	                   TRUE, initial, name, sizeof(name)))
+	{
+		return;
+	}
+
+	/* The type of an image is recognised by its extension */
+	length = strlen(name);
+	if (length < strlen(extension) || strcasecmp(name + length - strlen(extension), extension) != 0)
+	{
+		if (length + strlen(extension) >= sizeof(name))
+		{
+			DisplayBeep(NULL);
+			return;
+		}
+		strcat(name, extension);
+	}
+
+	params[0] = (ULONG) FilePart((STRPTR) name);
+	lock = Lock((STRPTR) name, ACCESS_READ);
+	if (lock)
+	{
+		UnLock(lock);
+		if (MUI_RequestA(app, window, 0, "RPCEmu", "_Replace|*_Cancel",
+		                 "\33c%s\n\nThis file is there already. Everything on it will be lost.",
+		                 params) != 1)
+		{
+			return;
+		}
+	}
+	if (!disc_blank_create(name, type))
+	{
+		MUI_RequestA(app, window, 0, "RPCEmu", "*_OK",
+		             "\33c%s\n\nThe disc image can't be created. If it is in a drive, choose another name.",
+		             params);
+		return;
+	}
+	disc_insert(drive, name);
+}
+
+
+/*
+** Open the about window. It is created the first time it is needed, and is
+** disposed together with the application. It shows the icon of the program.
+*/
+
+static void about_open(void)
+{
+	static Object *aboutbox = NULL;
+	ULONG open = FALSE;
+
+	if (aboutbox == NULL)
+	{
+		aboutbox = AboutboxObject,
+			MUIA_Aboutbox_Credits, ABOUT_CREDITS,
+			End;
+		if (aboutbox != NULL)
+		{
+			DoMethod(aboutbox, MUIM_Notify, MUIA_Window_CloseRequest, TRUE,
+			         MUIV_Notify_Self, 3, MUIM_Set, MUIA_Window_Open, FALSE);
+			DoMethod(app, OM_ADDMEMBER, aboutbox);
+		}
+	}
+	if (aboutbox != NULL)
+	{
+		set(aboutbox, MUIA_Window_Open, TRUE);
+		get(aboutbox, MUIA_Window_Open, &open);
+	}
+	if (!open)
+	{
+		ULONG params[1];
+
+		params[0] = (ULONG) ABOUT_TEXT;
+		MUI_RequestA(app, window, 0, "About RPCEmu", "*_OK", "%s", params);
+	}
+}
+
+
+/*
+** Something was chosen in the menu.
+*/
+
+static void menu_handle(ULONG id)
+{
+	/* A window is opened, the release of keys may go to that one */
+	key_event_put(KEY_RELEASE_ALL);
+	mouse_mouse_release(1 | MOUSE_ADJUST | MOUSE_MENU);
+
+	if (id >= ID_BLANK0 && id < ID_BLANK_END)
+	{
+		disc_create((id - ID_BLANK0) / DISC_BLANK_TYPES, (id - ID_BLANK0) % DISC_BLANK_TYPES);
+		return;
+	}
+
+	switch (id)
+	{
+		case ID_RESET:
+			/* Cancel is the default, and gives 0 */
+			if (MUI_RequestA(app, window, 0, "RPCEmu", "_OK|*_Cancel",
+			                 "\33cThis will reset RPCEmu!\n\nOkay to continue?", NULL) == 1)
+			{
+				reset_requested = TRUE;
+			}
+			break;
+		case ID_ABOUT:
+			about_open();
+			break;
+		case ID_ABOUTMUI:
+			DoMethod(app, MUIM_Application_AboutMUI, window);
+			break;
+		case ID_ICONIFY:
+			set(app, MUIA_Application_Iconified, TRUE);
+			break;
+		case ID_DISC0:
+			disc_choose(0);
+			break;
+		case ID_DISC1:
+			disc_choose(1);
+			break;
+	}
 }
 
 
@@ -1056,9 +1653,12 @@ DISPATCHER(MyClass)
 		case MUIM_HandleInput: return(mHandleInput(cl,obj,(APTR)msg));
 		case MUIM_Setup      : return(mSetup      (cl,obj,(APTR)msg));
 		case MUIM_Cleanup    : return(mCleanup    (cl,obj,(APTR)msg));
+		case MUIM_Show       : return(mShow       (cl,obj,(APTR)msg));
+		case MUIM_Hide       : return(mHide       (cl,obj,(APTR)msg));
 		case MUIM_RPCEmu_Resize: return(mResize   (cl,obj,(APTR)msg));
-		case MUIM_RPCEmu_Reset : reset_requested = TRUE; return(0);
 		case MUIM_RPCEmu_Mips  : return(mMips     (cl,obj,(APTR)msg));
+		case MUIM_RPCEmu_CheckSize: window_check_size(obj); return(0);
+		case MUIM_RPCEmu_DiscError: return(mDiscError(cl,obj,(APTR)msg));
 		case MUIM_RPCEmu_Fullscreen: display_switch(fullscreen_screen == NULL); return(0);
 	}
 
@@ -1150,6 +1750,42 @@ has_option(int argc, char **argv, const char *name)
 	return 0;
 }
 
+/**
+ * Make the screen modes of MorphOS available in RISC OS, as a monitor type.
+ */
+static void
+write_monitor_file(void)
+{
+	static MonitorSizes sizes;
+	struct List *modes;
+	int ok;
+
+	/* All with more than 256 colours, the others are of no use for our screen */
+	modes = AllocCModeListTags(CYBRMREQ_MinDepth, 15,
+	                           CYBRMREQ_MinWidth, 640,
+	                           CYBRMREQ_MinHeight, 400,
+	                           CYBRMREQ_MaxWidth, 4096,
+	                           CYBRMREQ_MaxHeight, 4096,
+	                           TAG_DONE);
+	if (modes != NULL)
+	{
+		struct CyberModeNode *mode;
+
+		for (mode = (struct CyberModeNode *) modes->lh_Head; mode->Node.ln_Succ != NULL;
+		     mode = (struct CyberModeNode *) mode->Node.ln_Succ)
+		{
+			monitor_file_add(&sizes, mode->Width, mode->Height);
+		}
+		FreeCModeList(modes);
+	}
+	/* The screen of the window may have another size */
+	monitor_file_add(&sizes, win->WScreen->Width, win->WScreen->Height);
+
+	ok = monitor_file_write(&sizes);
+	printf("Monitor type MorphOS-built-in: %d screen sizes%s\n", sizes.count,
+	       ok ? "" : ", not written (no !Boot with monitor types in hostfs?)");
+}
+
 int main(int argc, char **argv)
 {
 	clock_t start;
@@ -1178,7 +1814,6 @@ int main(int argc, char **argv)
 	volatile uint64_t globaltime=(uint64_t)0;
 	BOOL eventdone=FALSE;
 	BOOL start_fullscreen=FALSE;
-	APTR  button;
 
 	winw=640;
 	winh=480;
@@ -1211,16 +1846,21 @@ int main(int argc, char **argv)
 	if (!(mcc = MUI_CreateCustomClass(NULL,MUIC_Area,NULL,sizeof(struct Data),DISPATCHER_REF(MyClass))))
 		printf("Could not create custom class.\n");
 
+	/* Without it MUI uses its default icon */
+	app_icon = GetDiskObject((STRPTR) "PROGDIR:RPCEmu");
+
 	app = ApplicationObject,
 		MUIA_Application_Title      , "RPCEmu",
-		//MUIA_Application_Version    , "$VER: Class3 20.164 (04.04.03)",
-		//MUIA_Application_Copyright  , "© 1993 Stefan Stuntz",
-		//MUIA_Application_Author     , "Stefan Stuntz",
-		//MUIA_Application_Description, "Demonstrate the use of custom classes.",
+		MUIA_Application_Version    , ABOUT_VERSION,
+		MUIA_Application_Copyright  , ABOUT_COPYRIGHT,
+		MUIA_Application_Author     , ABOUT_AUTHOR,
+		MUIA_Application_Description, ABOUT_DESCRIPTION,
 		MUIA_Application_Base       , "RPCEMU",
+		MUIA_Application_DiskObject , app_icon,
 
 		SubWindow, window = WindowObject,
-			MUIA_Window_Title, "RPCEmu for MorphOS",
+			MUIA_Window_Title, window_titles[0],
+			MUIA_Window_Menustrip, MUI_MakeObject(MUIO_MenustripNM, (ULONG) menu, 0),
 			MUIA_Window_ID   , MAKE_ID('R','P','C','E'),
 			MUIA_Window_Borderless,     FALSE,
 			MUIA_Window_CloseGadget,    TRUE,
@@ -1233,19 +1873,9 @@ int main(int argc, char **argv)
 			WindowContents, VGroup,
 			   MUIA_InnerLeft,   0,
 			   MUIA_InnerRight,  0,
-			   //MUIA_InnerTop,    0,
+			   MUIA_InnerTop,    0,
 			   MUIA_InnerBottom, 0,
 				
-				Child, toolbar = HGroup,
-					Child, button=SimpleButton("Reset"),
-					Child, mipscount = TextObject,
-						TextFrame,
-						MUIA_Background, MUII_TextBack,
-						MUIA_Text_PreParse, "\33c",
-						MUIA_Text_Contents, "mips",
-						End,
-					End,
-
 					Child, MyObj = NewObject(mcc->mcc_Class,NULL, TextFrame,
 													 MUIA_InnerLeft, 0, MUIA_InnerRight, 0, MUIA_InnerTop, 0, MUIA_InnerBottom, 0,
 					       	   				 MUIA_Background, MUII_WindowBack, TAG_DONE),
@@ -1263,39 +1893,27 @@ int main(int argc, char **argv)
 		End;
 
 
-	//set(button,MUIA_Text_SetVMax,FALSE);
-	//set(window,MUIA_Window_ActiveObject,button);
-	//set(mipscount,MUIA_Text_Contents,"test1");
-	//DoMethod(mipscount,MUIM_Set,MUIA_String_Contents, "banan1");
-	//set(window,MUIA_Window_DefaultObject, MyObj);
-	//DoMethod(mipscount,MUIM_Set,MUIA_String_Contents, "banan2");
-	//set(mipscount,MUIA_Text_Contents, "test2");
 	if (!app)
 	{
 		printf("Could not create application.\n");
+		app_icon_free();
 		if (mcc)
 			MUI_DeleteCustomClass(mcc);
 		return(20);
 	}
 
-	/* Keep the button at its minimum width, the MIPS counter gets the rest */
-	set(button,MUIA_HorizWeight,0);
-	DoMethod(button,MUIM_Notify,MUIA_Pressed,FALSE,
-		MyObj,1,MUIM_RPCEmu_Reset);
 	DoMethod(window,MUIM_Notify,MUIA_Window_CloseRequest,TRUE,
 		app,2,MUIM_Application_ReturnID,MUIV_Application_ReturnID_Quit);
 	set(window,MUIA_Window_Open,TRUE);
-	//DoMethod(mipscount,MUIM_Set,MUIA_String_Contents,"banan");
-	//set(mipscount,MUIA_Text_Contents,"test3");
    if (Init_Libs())
 	{
-    printf("hello\n");
 	int oldcputime=0;
 	get(window,MUIA_Window_Window,&win);
 	if (!win)
 	{
 		printf("Could not open window.\n");
 		MUI_DisposeObject(app);
+		app_icon_free();
 		MUI_DeleteCustomClass(mcc);
 		return(20);
 	}
@@ -1305,10 +1923,9 @@ int main(int argc, char **argv)
                          WA_SimpleRefresh,FALSE,WA_Activate,TRUE,WA_Flags, WFLG_REPORTMOUSE,TAG_DONE);
 
 	*/
+	window_find_max(win);
     winport=win->UserPort;
 	float ggg =(800.0*600.0)/(640.0*480.0);
-	//DoMethod(mipscount,MUIM_Set,MUIA_String_Contents,"banan");
-	//set(mipscount,MUIA_Text_Contents,"test4");
 	running1=1;
 	
     //init_pointer ();
@@ -1319,6 +1936,10 @@ int main(int argc, char **argv)
 
     cp15_init();
     
+    /* Before the memory is allocated, and before the ROM is adapted to it */
+    if (has_option(argc, argv, "vram16")) {
+        mem_vram_size = 16;
+    }
     mem_init();
     
     loadroms();
@@ -1346,8 +1967,9 @@ int main(int argc, char **argv)
     
     initcodeblocks();
     initpodulerom();
+    write_monitor_file();
    
-    mem_reset(256,8);
+    mem_reset(256, mem_vram_size);
     
     iomd_reset(IOMDType_IOMD);
    
@@ -1380,7 +2002,6 @@ int main(int argc, char **argv)
 
 	
 	
-    dumpregs();
 	currentval2=time_delay(&currentval,0);
 		//start = (clock()*1000);// / CLOCKS_PER_SEC) / 1000;
 		//DateStamp(&dstamp);
@@ -1423,9 +2044,15 @@ int main(int argc, char **argv)
         struct IntuiMessage *imsg;
 	{
 		ULONG sigs = 0;
+		ULONG id;
 
-		while (DoMethod(app, MUIM_Application_NewInput, &sigs) != MUIV_Application_ReturnID_Quit)
+		while ((id = DoMethod(app, MUIM_Application_NewInput, &sigs)) != (ULONG) MUIV_Application_ReturnID_Quit)
 		{
+			if (id != 0)
+			{
+				menu_handle(id);
+				continue;
+			}
 			if (sigs)
 			{
 				sigs = Wait(sigs | SIGBREAKF_CTRL_C);
@@ -1451,8 +2078,6 @@ int main(int argc, char **argv)
 	show_fatal_message();
 
 		 iomd_end();
-        	//fdc_image_save(discname[0], 0);
-        	//fdc_image_save(discname[1], 1);
         	free(vram);
         	free(ram00);
         	free(ram01);
@@ -1462,19 +2087,19 @@ int main(int argc, char **argv)
 			//free_pointer ();
     		
 		//CloseWindow(win);
-	printf("after free\n");
 	display_close();
 	window_forget();
-	printf("after win close\n");
+	if (disc_requester != NULL)
+	{
+		MUI_FreeAslRequest(disc_requester);
+	}
 	MUI_DisposeObject(app);     /* dispose all objects. */
-	printf("after dispose \n");
+	app_icon_free();
 	MUI_DeleteCustomClass(mcc); /* delete the custom class. */
-	printf("after custclas\n");
 	   closevideo();
 	
 		Cleanup_Libs();
 	}
-		printf("before return\n");
 		return(fatal_message[0] ? 20 : 0);
     
 
@@ -1502,6 +2127,39 @@ static uint64_t elapsed_us(const struct timeval *from, const struct timeval *to)
 		return 0;
 	}
 	return (us > 1000000) ? 1000000 : (uint64_t) us;
+}
+
+/**
+ * The time for the timers of the emulated machine.
+ *
+ * It never goes back, also not when the clock of the host is changed.
+ *
+ * thread: emulation
+ *
+ * @return Nanoseconds since the first call
+ */
+uint64_t
+rpcemu_nsec_timer_ticks(void)
+{
+#ifdef DEVICES_TIMER_H_TIMEVAL_CAMELCASE
+	static struct TimeVal last;
+	struct TimeVal now;
+#else
+	static struct timeval last;
+	struct timeval now;
+#endif
+	static uint64_t total = 0;
+	static BOOL started = FALSE;
+
+	GetSysTime(&now);
+	if (started)
+	{
+		total += elapsed_us(&last, &now);
+	}
+	started = TRUE;
+	last = now;
+
+	return total * 1000;
 }
 
 /* When the time was last added to delaytime, see vidcthreadrunner3() */
@@ -1540,7 +2198,7 @@ rpcemu_idle(void)
 
 	/* The callbacks are counted down by the main loop, which has to run for that */
 	if (idle_timer == NULL || idle_waited || armirq || reset_requested || !running1 ||
-	    kcallback || mcallback || fdccallback || idecallback || key_get != key_put)
+	    kcallback || mcallback || fdccallback || motoron || idecallback || key_get != key_put)
 	{
 		return;
 	}
@@ -1579,11 +2237,13 @@ machine_reset(void)
 	/* mem_reset() reallocates the RAM, which the video thread reads from */
 	pthread_mutex_lock(&video_mutex);
 
-	mem_reset(256, 8);
+	mem_reset(256, mem_vram_size);
 	cp15_reset(CPUModel_SA110);
 	resetarm(CPUModel_SA110);
 	keyboard_reset();
 	memset(key_down, 0, sizeof(key_down));
+	disc_stop(0);
+	disc_stop(1);
 	fdc_reset();
 	iomd_reset(IOMDType_IOMD);
 	updateirqs(); /* Don't let an old interrupt hit the freshly reset CPU */
@@ -1730,8 +2390,6 @@ vidcthreadrunner3(void *threadid)
 //	tv2.tv_nsec=400000;
 	//tv2.tv_sec=0;
 	delaytime=0;
-	//set(mipscount,MUIA_Text_Contents,"test7");
-	//DoMethod(mipscount,MUIM_Set,MUIA_String_Contents,"banan");
 	GetSysTime(&lastval);
     while (working && running1!=0)
     {
@@ -1739,7 +2397,6 @@ vidcthreadrunner3(void *threadid)
 		
 		if (!running1)
 		{
-			printf("running10\n");
 			return NULL;
 		}
 		
@@ -1750,6 +2407,10 @@ vidcthreadrunner3(void *threadid)
 			{
 				reset_requested = FALSE;
 				machine_reset();
+			}
+			if (disc_requested)
+			{
+				disc_requests_process();
 			}
 			key_events_process();
 			/* Reading the clock and drawscr() below cost time as well, so
@@ -1777,22 +2438,14 @@ vidcthreadrunner3(void *threadid)
 				mouse_ps2_callback();
 			}
 		}
-		if (fdccallback) {
-			fdccallback -= 100;
-			if (fdccallback <= 0) {
-				fdccallback = 0;
-				fdc_callback();
-			}
-		}
+		/* The floppy drive is only handled in arm.c. If it was done here as
+		   well, a sector could end before RISC OS has fetched its last byte */
 		if (idecallback) {
 			idecallback -= 10;
 			if (idecallback <= 0) {
 				idecallback = 0;
 				callbackide();
 			}
-		}
-		if (motoron) {
-			//disc_poll();
 		}
 	
 #endif
@@ -1821,7 +2474,6 @@ vidcthreadrunner3(void *threadid)
 		
 		if (!running1)
 		{
-			printf("running1a\n");
 			return NULL;
 		}
 		/* Time since the previous pass, so that nothing is left out */
@@ -1867,6 +2519,16 @@ vidcthreadrunner3(void *threadid)
 			inscount = 0;
 		}
 		totsecs += elapsed;
+		if (early_checks > 0)
+		{
+			early_check_time += elapsed;
+			if (early_check_time >= EARLY_CHECK_INTERVAL)
+			{
+				early_check_time = 0;
+				early_checks--;
+				DoMethod(app, MUIM_Application_PushMethod, MyObj, 1, MUIM_RPCEmu_CheckSize);
+			}
+		}
 		if (jit_stats) {
 			time_stats_print();
 		}
@@ -1881,7 +2543,6 @@ vidcthreadrunner3(void *threadid)
 		}
 		if (!running1)
 		{
-			printf("running1\n");
 			return NULL;
 		}
 //}		
@@ -1889,7 +2550,6 @@ vidcthreadrunner3(void *threadid)
 	
 
 	}
-	printf("exit thread\n");
 	return NULL;
 }
 
@@ -1906,6 +2566,8 @@ emulation_thread(void *threadid)
 	network_morphos_open();
 	idle_timer = create_timer(UNIT_MICROHZ);
 	result = vidcthreadrunner3(threadid);
+	fdc_image_eject(0);
+	fdc_image_eject(1);
 	delete_timer(idle_timer);
 	idle_timer = NULL;
 	network_morphos_close();
@@ -1955,7 +2617,11 @@ vidc_request_resize(int x, int y)
 	}
 	last_x = x;
 	last_y = y;
-	DoMethod(app, MUIM_Application_PushMethod, MyObj, 3, MUIM_RPCEmu_Resize, x, y);
+	wanted_width = x;
+	wanted_height = y;
+	DoMethod(app, MUIM_Application_PushMethod, MyObj, 1, MUIM_RPCEmu_Resize);
+	early_checks = EARLY_CHECKS;
+	early_check_time = 0;
 }
 
 /* Must be called without holding the video mutex */
@@ -2007,7 +2673,6 @@ vidcthreadrunner2(void *threadid)
 void
 vidcstartthread(void)
 {
-    printf("START THREAD\n");
 	if (pthread_create(&video_thread2, NULL, vidcthreadrunner2, NULL) == 0)
 	{
 		video_thread_started = TRUE;

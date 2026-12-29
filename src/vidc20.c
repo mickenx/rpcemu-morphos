@@ -110,8 +110,8 @@ static struct cached_state {
 
 /* Two dirty buffers, so one can be written to by the main thread
    while the display thread is reading the other */
-static uint8_t dirtybuffer1[512 * 4];
-static uint8_t dirtybuffer2[512 * 4];
+static uint8_t dirtybuffer1[512 * 8];
+static uint8_t dirtybuffer2[512 * 8];
 
 /* Dirty buffer currently in use by main thread */
 uint8_t *dirtybuffer = dirtybuffer1;
@@ -247,7 +247,10 @@ resizedisplay(int x, int y)
 	if (y < MIN_Y_SIZE) {
 		y = MIN_Y_SIZE;
 	}
-	printf("resize: x %d y %d\n",x,y);
+	/* Modes below the minimum size get here on every frame */
+	if (x != current_sizex || y != current_sizey) {
+		printf("Screen mode: %dx%d\n", x, y);
+	}
 	current_sizex = x; //1024;
 	current_sizey = y ;//768;
 	thr.bitmap = realloc(thr.bitmap,(size_t)(x*y* 4));
@@ -508,7 +511,9 @@ drawscr(int needredraw)
 void
 vidcthread(void)
 {
-	const uint32_t vidstart = thr.iomd_vidstart & 0x7ffff0;
+	/* The part of the addresses inside the video memory */
+	const uint32_t mask = (thr.iomd_vidinit & 0x10000000) ? 0x7fffff : mem_vrammask;
+	const uint32_t vidstart = thr.iomd_vidstart & mask & ~0xfu;
 	uint32_t vidend;
 	uint32_t *vidp = NULL;
 	int drawit = 0;
@@ -534,13 +539,13 @@ vidcthread(void)
 	} else {
 		/* Using VRAM for video */
 		ramp = (const uint8_t *) vram;
-		vidend = (thr.iomd_vidend + 2048) & 0xfffff0;
-		if (vidend > 0x800000) {
-			vidend &= 0x7ffff0;
+		vidend = ((thr.iomd_vidend & mask) + 2048) & ~0xfu;
+		if (vidend > mask + 1) {
+			vidend &= mask;
 		}
 	}
 
-	addr = thr.iomd_vidinit & 0x7fffff;
+	addr = thr.iomd_vidinit & mask;
 
 	drawit = thr.dirtybuffer[addr >> 12];
 	if (drawit) {
@@ -1067,7 +1072,6 @@ writevidc20(uint32_t val)
 
 		case 0x94: /* Vertical Display End Register */
 			vidc.vder = val & 0x1fff;
-			printf("vder: %d\n",vidc.vder);
 			vidc.palchange = 1;
 			break;
 
@@ -1193,5 +1197,5 @@ vidc_request_redraw(void)
 void
 resetbuffer(void)
 {
-	memset(dirtybuffer, 0xff, 512 * 4);
+	memset(dirtybuffer, 0xff, sizeof(dirtybuffer1));
 }

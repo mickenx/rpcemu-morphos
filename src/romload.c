@@ -85,6 +85,31 @@ romload_patch(void)
 }
 
 /**
+ * RISC OS 5 looks if there is more than 2 MB VRAM, and then takes it for granted
+ * that it is 8 MB. Make that 16 MB, the most there is room for in the memory map
+ * of a RiscPC.
+ *
+ * @return 0 if this ROM doesn't have this code
+ */
+static int
+romload_patch_vram16(void)
+{
+	uint32_t a;
+
+	for (a = 0; a < 0x10000 >> 2; a++) {
+		if (rom[a]     == 0xe3a00402 &&                /* MOV   r0, #0x02000000 */
+		    rom[a + 3] == 0xe2801501 &&                /* ADD   r1, r0, #4MB */
+		    (rom[a + 4] & 0xff000000) == 0xeb000000 && /* BL    <are they different?> */
+		    rom[a + 5] == 0x03a06008)                  /* MOVEQ r6, #8 */
+		{
+			rom[a + 5] = 0x03a06010;               /* MOVEQ r6, #16 */
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/**
  * Load the ROM image, calls fatal() on error.
  */
 void
@@ -145,6 +170,14 @@ loadroms(void)
 
 	/* Patch ROM  */
 	romload_patch();
+	if (mem_vram_size == 16) {
+		if (romload_patch_vram16()) {
+			printf("Video memory: 16 MB\n");
+		} else {
+			printf("Video memory: 8 MB, this ROM can't use 16 MB\n");
+			mem_vram_size = 8;
+		}
+	}
 
 	/* Patch Netstation versions of NCOS to bypass the results of the POST that we currently fail */
 	/* NCOS 0.10 */

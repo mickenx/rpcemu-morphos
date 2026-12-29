@@ -158,9 +158,6 @@ static void bootp_reply(Slirp *slirp, const struct bootp_t *bp)
     else
         DPRINTF("\n");
 
-    printf("Network: DHCP message type %d from RISC OS, for address %08x\n",
-           dhcp_msg_type, (unsigned) ntohl(preq_addr.s_addr));
-
     if (dhcp_msg_type == 0)
         dhcp_msg_type = DHCPREQUEST; /* Force reply for old BOOTP clients */
 

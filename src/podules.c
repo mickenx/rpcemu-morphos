@@ -89,7 +89,6 @@ addpodule(void (*writel)(podule *p, int easi, uint32_t addr, uint32_t val),
               void (*reset)(podule *p),
               int broken)
 {
-	printf("freepodule: %d\n",freepodule);
         if (freepodule==8) return NULL; /*All podules in use!*/
         podules[freepodule].readl=readl;
         podules[freepodule].readw=readw;
@@ -100,7 +99,6 @@ addpodule(void (*writel)(podule *p, int easi, uint32_t addr, uint32_t val),
         podules[freepodule].timercallback=timercallback;
         podules[freepodule].reset=reset;
         podules[freepodule].broken=broken;
-        rpclog("Podule added at %i\n",freepodule);
         freepodule++;
         return &podules[freepodule-1];
 }

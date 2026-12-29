@@ -53,13 +53,13 @@
 #include "iomd.h"
 #include "keyboard.h"
 #include "fdc.h"
+#include "disc.h"
 #include "ide.h"
 #include "jit-ppc.h"
 
 ARMState arm;
 
 int blockend;
-static int fdci=0;
 static int cycles;
 static int jit_debt;	/**< Instructions executed too many by the recompiler */
 int prefabort;
@@ -326,7 +326,6 @@ void dumpregs(void)
                    arm.reg[3], arm.reg[7], arm.reg[11], arm.reg[15],
                    mmu ? "MMU enabled" : "MMU disabled");
         rpclog("%s",s);
-        printf("%s",s);
 
         memmode=1;
 }
@@ -2176,7 +2175,7 @@ window_end:
 			}
 		}
 		if (fdccallback) {
-			fdccallback -= 10;
+			fdccallback -= 100;
 			if (fdccallback <= 0) {
 				fdccallback = 0;
 				fdc_callback();
@@ -2191,12 +2190,8 @@ window_end:
 			}
 		}
 		if (motoron) {
-			fdci--;
-			if (fdci <= 0) {
-				fdci = 20000;
-				iomd.irqa.status |= IOMD_IRQA_FLOPPY_INDEX;
-				updateirqs();
-			}
+			/* One byte of the floppy disc */
+			disc_poll();
 		}
 		// cyc=(oldcyc-cycles);
 		cycles -= window;

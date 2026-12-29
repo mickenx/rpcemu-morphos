@@ -260,11 +260,9 @@ initpodulerom(void)
 		free(podulerom);
 	}
 	poduleromsize = 0;
-	printf("poduledir %s\n",romdirectory);
 	/* Scan directory for podule files */
 	dir = opendir(romdirectory);
 	if (dir != NULL) {
-		printf("romdir not null\n");
 		while ((d = readdir(dir)) != NULL && file < MAXROMS) {
 			//printf("roms %s\n",d->d_name);
 			const char *ext = rpcemu_file_get_extension(d->d_name);

@@ -892,7 +892,6 @@ mouse_mouse_move_relative(int dx, int dy)
 
 	mouse.x = mouse.dx;
 	mouse.y = mouse.dy;
-	printf("mouse x %d y %d\n",mouse.x,mouse.y);
 	mouse_process();
 }
 
@@ -905,7 +904,6 @@ void
 mouse_mouse_press(int buttons)
 {
 	mouse.buttons |= buttons;
-	printf("mouse.buttns %d buttons %d\n",mouse.buttons,buttons);
 	// Capture mode
 	if(!mousehack) {
 		mouse_process();
@@ -946,7 +944,6 @@ keyboard_key_press(const uint8_t *scan_codes)
 	if (scan_codes == NULL) {
 		return;
 	}
-	printf("keydown\n");
 	ps2_queue(&kbd.queue, scan_codes[0]);
 	if (scan_codes[0] == 0xe0) {
 		/* 2-byte scan code */
@@ -977,7 +974,6 @@ keyboard_key_release(const uint8_t *scan_codes)
 	//ps2_queue(&kbd.queue, 0xf0);
 	//kcallback = 20;
 	//kbd.command = 0xfe;
-	printf("key up\n");
 	//return;
 	if (scan_codes[0]==0xe1)
 		return;

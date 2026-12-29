@@ -67,6 +67,7 @@ int mmu = 0;     /**< Bool of whether the MMU is enabled */
 int memmode = 0; /**< Bool of whether ARM is in a privileged mode */
 
 uint32_t mem_rammask; /**< Mask used for SIMM Bank 0/1 to handle the repeating address space */
+int mem_vram_size = 8; /**< Amount of VRAM in megabytes, 8 or 16 */
 uint32_t mem_vrammask; /**< Mask used for VRAM to handle the repeating address space */
 
 static uint8_t *ramb00 = NULL; /**< Byte pointer to SIMM 0 Bank 0 of physical RAM */
@@ -97,7 +98,7 @@ static int vraddrlpos, vwaddrlpos;
 void mem_init(void)
 {
 	rom  = malloc(ROMSIZE);
-	vram = malloc(8 * 1024 * 1024); /*8 meg VRAM!*/
+	vram = malloc(mem_vram_size * 1024 * 1024);
 	romb  = (uint8_t *) rom;
 	vramb = (uint8_t *) vram;
 machine.cpu_model=CPUModel_ARM610;

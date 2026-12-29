@@ -12,6 +12,7 @@
 #include "network.h"
 #include "network-nat.h"
 #include "podules.h"
+#include "jit-ppc.h"
 
 #include "slirp/libslirp.h"
 
@@ -76,7 +77,8 @@ stats_max(uint32_t *max, uint32_t value)
 }
 
 /**
- * Print the statistics now and then, but only if there has been any traffic.
+ * Print the statistics now and then, with the option jitstats and only if there
+ * has been any traffic.
  *
  * @param now Current time in ms
  */
@@ -86,7 +88,7 @@ stats_print(uint32_t now)
 	if (now - stats.start < STATS_MS) {
 		return;
 	}
-	if (stats.rx_packets + stats.tx_packets > 0) {
+	if (jit_stats && stats.rx_packets + stats.tx_packets > 0) {
 		printf("Network: in %u bytes/%u packets, out %u/%u, longest: host %u ms, gap %u ms, wait %u ms\n",
 		       (unsigned) stats.rx_bytes, stats.rx_packets,
 		       (unsigned) stats.tx_bytes, stats.tx_packets,

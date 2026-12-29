@@ -2363,7 +2363,6 @@ static void
 hostfs_register(ARMul_State *state)
 {
   assert(state);
-printf("hostfs_register %d\n",state->Reg[0]);
 
   /* Does R0 contain the supported protocol? */
   if (state->Reg[0] == HOSTFS_PROTOCOL_VERSION) {
